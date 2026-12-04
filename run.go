@@ -1,55 +1,74 @@
 package coda
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
 	"github.com/yosev/coda/pkg/fn"
 )
 
-func (c *Coda) run() error {
+func (c *Coda) run(ctx context.Context) error {
 	start := time.Now()
 	defer func() {
 		since := time.Since(start)
-		c.Stats.CodaRuntimeTotalMs += float64(since.Milliseconds())
+		c.updateStats(func(s *CodaStats) { s.CodaRuntimeTotalMs += float64(since.Milliseconds()) })
 	}()
 
-	if startUid, err := c.findEntrypoint(); err != nil {
+	startUid, err := c.findEntrypoint()
+	if err != nil {
 		return err
-	} else {
-		if err := c.validateLinks(); err != nil {
-			return fmt.Errorf("failed to validate links: %s", err)
-		} else {
-			c.debug(fmt.Sprintf("found %d operations", len(c.Operations)))
-			lastUid, err := c.runOperations(startUid)
-			if err != nil {
-				return fmt.Errorf("failed to execute node '%s': %s", lastUid, err)
-			}
-		}
-
+	}
+	if err := c.validateLinks(); err != nil {
+		return fmt.Errorf("failed to validate links: %s", err)
 	}
 
+	c.debug(fmt.Sprintf("found %d operations", len(c.Operations)))
+	lastUid, err := c.runOperations(ctx, startUid)
+	c.async.Wait() // async operations belong to the run: wait for them in any case
+	if err != nil {
+		if lastUid == "" {
+			return err
+		}
+		return fmt.Errorf("failed to execute node '%s': %s", lastUid, err)
+	}
 	return nil
 }
 
-func (c *Coda) runOperations(uid string) (string, error) {
-	for uid != "" {
+// maxSteps returns the configured step limit of a run.
+func (c *Coda) maxSteps() int {
+	if c.Coda != nil && c.Coda.MaxSteps > 0 {
+		return c.Coda.MaxSteps
+	}
+	return DefaultMaxSteps
+}
+
+func (c *Coda) runOperations(ctx context.Context, uid string) (string, error) {
+	maxSteps := c.maxSteps()
+	for steps := 0; uid != ""; steps++ {
+		if err := ctx.Err(); err != nil {
+			return "", fmt.Errorf("run canceled before operation '%s': %w", uid, err)
+		}
+		if steps >= maxSteps {
+			return "", fmt.Errorf("run stopped after %d operations before operation '%s': maxSteps exceeded, the workflow probably loops forever", maxSteps, uid)
+		}
+
 		op, ok := c.Operations[uid]
 		if !ok {
 			return uid, fmt.Errorf("operation with UID %s not found", uid)
 		}
 
-		err := c.executeOperation(op)
+		err := c.executeOperation(ctx, uid, op)
 		if err != nil {
-			c.Stats.OperationsFailedTotal++
 			if op.OnFail == "" {
 				return uid, err
 			}
 			uid = op.OnFail
 		} else {
-			c.Stats.OperationsSuccessfulTotal++
 			if op.OnSuccess == "" {
 				return uid, nil
 			}
@@ -60,58 +79,180 @@ func (c *Coda) runOperations(uid string) (string, error) {
 	return uid, nil
 }
 
-func (c *Coda) executeOperation(op Operation) error {
-	if action, ok := fns.GetFns()[op.Action]; !ok {
-		return fmt.Errorf("unknown action: %s", op.Action)
-	} else {
-		if c.isBlacklisted(action.Category) {
-			c.Stats.OperationsBlacklistedTotal++
-			return fmt.Errorf("category of operation '%s' is disabled (%s)", op.Action, action.Category)
-		}
-		start := time.Now()
-		defer func() {
-			since := time.Since(start)
-			c.Stats.OperationsTotal++
-			c.Stats.OperationsRuntimeTotalMs += float64(since.Milliseconds())
-			c.debug(fmt.Sprintf("executed operation '%s' after %s", action.Name, since))
-		}()
-		p, err := c.resolveVariables(op.Params)
-		if err != nil {
-			c.Stats.VariablesFailedTotal++
-			return fmt.Errorf("failed to resolve variables: %v", err)
-		}
-		op.Params = p
+// executeOperation runs a single operation and writes exactly one log entry
+// for it. For async operations the entry is written once the operation has
+// finished, so their failures show up in the logs as well.
+func (c *Coda) executeOperation(ctx context.Context, uid string, op Operation) error {
+	start := time.Now()
 
-		execWithLock := func() error {
-			result, err := action.Handler(op.Params)
-			if err != nil {
-				return err
-			}
-
-			// delay locking to make this routine non-blocking during the actual execution
-			c.mutex.Lock()
-			defer c.mutex.Unlock()
-
-			if op.Store != "" && len(result) != 0 {
-				// check if the result should be stored in a JSON path
-				if strings.Contains(op.Store, ".") {
-					err := c.storeNestedJSONValue(op.Store, result)
-					if err != nil {
-						return fmt.Errorf("failed to store nested value: %v", err)
-					}
-				} else {
-					c.Store[op.Store] = result
-				}
-			}
-			return nil
-		}
-
-		if op.Async {
-			go execWithLock()
-			return nil
-		}
-		return execWithLock()
+	action, ok := fns.Get(op.Action)
+	if !ok {
+		err := fmt.Errorf("unknown action: %s", op.Action)
+		c.finishOperation(uid, op, nil, start, 0, err)
+		return err
 	}
+	if c.isBlacklisted(action.Category) {
+		c.updateStats(func(s *CodaStats) { s.OperationsBlacklistedTotal++ })
+		err := fmt.Errorf("category of operation '%s' is disabled (%s)", op.Action, action.Category)
+		c.finishOperation(uid, op, action, start, 0, err)
+		return err
+	}
+
+	p, err := c.resolveVariables(op.Params)
+	if err != nil {
+		c.updateStats(func(s *CodaStats) { s.VariablesFailedTotal++ })
+		err = fmt.Errorf("failed to resolve variables: %v", err)
+		c.finishOperation(uid, op, action, start, 0, err)
+		return err
+	}
+	op.Params = p
+
+	execAndLog := func() error {
+		attempts, err := c.execAndStore(ctx, uid, action, op)
+		c.updateStats(func(s *CodaStats) {
+			s.OperationsTotal++
+			s.OperationsRuntimeTotalMs += float64(time.Since(start).Milliseconds())
+		})
+		c.finishOperation(uid, op, action, start, attempts, err)
+		return err
+	}
+
+	if op.Async {
+		c.async.Add(1)
+		go func() {
+			defer c.async.Done()
+			_ = execAndLog() // the outcome is logged; async failures do not fail the run
+		}()
+		return nil
+	}
+	return execAndLog()
+}
+
+// finishOperation counts and logs the outcome of an operation.
+func (c *Coda) finishOperation(uid string, op Operation, action *fn.FnEntry, start time.Time, attempts int, err error) {
+	c.updateStats(func(s *CodaStats) {
+		if err != nil {
+			s.OperationsFailedTotal++
+		} else {
+			s.OperationsSuccessfulTotal++
+		}
+	})
+	c.logOperation(uid, op, action, start, attempts, err)
+}
+
+// execAndStore calls the operation's function, retrying it as configured,
+// and stores its result. It returns the number of attempts made.
+func (c *Coda) execAndStore(ctx context.Context, uid string, action *fn.FnEntry, op Operation) (int, error) {
+	result, attempts, err := c.callWithRetry(ctx, uid, action, op)
+	if err != nil {
+		return attempts, err
+	}
+
+	// delay locking to make this routine non-blocking during the actual execution
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+
+	if op.Store != "" && len(result) != 0 {
+		// check if the result should be stored in a JSON path
+		if strings.Contains(op.Store, ".") {
+			if err := c.storeNestedJSONValue(op.Store, result); err != nil {
+				return attempts, fmt.Errorf("failed to store nested value: %v", err)
+			}
+		} else {
+			c.Store[op.Store] = result
+		}
+	}
+	return attempts, nil
+}
+
+// callWithRetry calls the function up to 1 + op.Retry.Max times, until it
+// succeeds or the run is canceled.
+func (c *Coda) callWithRetry(ctx context.Context, uid string, action *fn.FnEntry, op Operation) (json.RawMessage, int, error) {
+	retries, delay, backoff := 0, time.Duration(0), 1.0
+	if op.Retry != nil {
+		retries = max(op.Retry.Max, 0)
+		delay = time.Duration(max(op.Retry.Delay, 0)) * time.Millisecond
+		if op.Retry.Backoff > 1 {
+			backoff = op.Retry.Backoff
+		}
+	}
+
+	for attempt := 1; ; attempt++ {
+		result, err := c.callWithTimeout(ctx, action, op)
+		if err == nil || attempt > retries || ctx.Err() != nil {
+			return result, attempt, err
+		}
+
+		c.updateStats(func(s *CodaStats) { s.OperationsRetriedTotal++ })
+		c.debug(fmt.Sprintf("operation '%s' failed (attempt %d of %d), retrying in %s: %v", uid, attempt, retries+1, delay, err))
+		if waitErr := sleepContext(ctx, delay); waitErr != nil {
+			return nil, attempt, fmt.Errorf("%w (retry canceled: %v)", err, waitErr)
+		}
+		delay = time.Duration(float64(delay) * backoff)
+	}
+}
+
+// callWithTimeout runs one attempt of the function. It returns as soon as
+// the run is canceled or the operation's timeout expires, even if the
+// function ignores its context; its eventual result is then discarded.
+func (c *Coda) callWithTimeout(ctx context.Context, action *fn.FnEntry, op Operation) (json.RawMessage, error) {
+	if op.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(op.Timeout)*time.Millisecond)
+		defer cancel()
+	}
+
+	type outcome struct {
+		result json.RawMessage
+		err    error
+	}
+	done := make(chan outcome, 1) // buffered: an abandoned handler must not block forever
+	go func() {
+		result, err := c.callHandler(ctx, action, op.Params)
+		done <- outcome{result, err}
+	}()
+
+	select {
+	case o := <-done:
+		if o.err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) && op.Timeout > 0 {
+			return nil, fmt.Errorf("timed out after %dms: %w", op.Timeout, o.err)
+		}
+		return o.result, o.err
+	case <-ctx.Done():
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) && op.Timeout > 0 {
+			return nil, fmt.Errorf("timed out after %dms", op.Timeout)
+		}
+		return nil, fmt.Errorf("canceled: %w", ctx.Err())
+	}
+}
+
+// sleepContext waits for d or until ctx is done.
+func sleepContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// callHandler runs the function, handing a snapshot of store and secrets to
+// functions that ask for it.
+func (c *Coda) callHandler(ctx context.Context, action *fn.FnEntry, params json.RawMessage) (json.RawMessage, error) {
+	if action.EnvHandler == nil {
+		return action.Handler(ctx, params)
+	}
+
+	c.mutex.RLock()
+	env := &fn.FnEnv{Store: maps.Clone(c.Store), Secrets: maps.Clone(c.Secrets)}
+	c.mutex.RUnlock()
+
+	return action.EnvHandler(ctx, env, params)
 }
 
 func (c *Coda) storeNestedJSONValue(path string, value json.RawMessage) error {

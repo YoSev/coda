@@ -1,6 +1,7 @@
 package fn
 
 import (
+	"context"
 	"encoding/json"
 	"time"
 
@@ -55,6 +56,9 @@ func (f *fnTime) init(fn *Fn) {
 		Name:        "Sleep",
 		Description: "Pauses execution for a specified duration in milliseconds",
 		Category:    f.category,
+		Parameters: []FnParameter{
+			{Name: "value", Description: "The duration to sleep in milliseconds", Type: "integer", Mandatory: true},
+		},
 	})
 }
 
@@ -62,22 +66,22 @@ type generateDatetimeParams struct {
 	Value string `json:"value" yaml:"value"`
 }
 
-func (f *fnTime) generateDatetime(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnTime) generateDatetime(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *generateDatetimeParams) (json.RawMessage, error) {
 		t := time.Now().Format(params.Value)
 		return utils.ReturnRaw(t), nil
 	})
 }
-func (f *fnTime) generateTimestampSec(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnTime) generateTimestampSec(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.ReturnRaw(time.Now().Unix()), nil
 }
-func (f *fnTime) generateTimestampMilli(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnTime) generateTimestampMilli(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.ReturnRaw(time.Now().UnixMilli()), nil
 }
-func (f *fnTime) generateTimestampMicro(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnTime) generateTimestampMicro(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.ReturnRaw(time.Now().UnixMicro()), nil
 }
-func (f *fnTime) generateTimestampNano(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnTime) generateTimestampNano(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.ReturnRaw(time.Now().UnixNano()), nil
 }
 
@@ -85,9 +89,15 @@ type sleepParams struct {
 	Value int64 `json:"value" yaml:"value"`
 }
 
-func (f *fnTime) sleep(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnTime) sleep(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *sleepParams) (json.RawMessage, error) {
-		time.Sleep(time.Duration(params.Value) * time.Millisecond)
-		return nil, nil
+		timer := time.NewTimer(time.Duration(params.Value) * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			return nil, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	})
 }

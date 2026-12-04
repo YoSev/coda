@@ -1,6 +1,7 @@
 package fn
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -38,14 +39,14 @@ type stdParams struct {
 	Value string `json:"value" yaml:"value"`
 }
 
-func (f *fnIo) stdout(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnIo) stdout(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *stdParams) (json.RawMessage, error) {
 		fmt.Fprintln(os.Stdout, params.Value)
 		return nil, nil
 	})
 }
 
-func (f *fnIo) stderr(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnIo) stderr(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *stdParams) (json.RawMessage, error) {
 		fmt.Fprintln(os.Stderr, params.Value)
 		return nil, nil

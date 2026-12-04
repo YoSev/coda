@@ -1,6 +1,7 @@
 package fn
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,9 +21,12 @@ func (f *fnCompare) init(fn *Fn) {
 		Description: "Compares two values using various operators (eq, gt, lt, contains, empty).",
 		Category:    f.category,
 		Parameters: []FnParameter{
-			{Name: "left", Mandatory: true},
-			{Name: "operator", Mandatory: true},
-			{Name: "right", Mandatory: false},
+			{Name: "left", Description: "The left value", Type: "any", Mandatory: true},
+			{Name: "operator", Description: "The comparison operator", Mandatory: true, Enum: []string{
+				string(OpEq), string(OpNe), string(OpGt), string(OpGte), string(OpLt), string(OpLte),
+				string(OpContains), string(OpEmpty), string(OpNotEmpty),
+			}},
+			{Name: "right", Description: "The right value (not needed for empty / not_empty)", Type: "any", Mandatory: false},
 		},
 	})
 }
@@ -49,7 +53,7 @@ type compareParams struct {
 	Right    any             `json:"right,omitempty"`
 }
 
-func (f *fnCompare) compare(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnCompare) compare(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *compareParams) (json.RawMessage, error) {
 		var result bool
 		switch params.Operator {
@@ -93,7 +97,7 @@ func (f *fnCompare) compare(j json.RawMessage) (json.RawMessage, error) {
 			result = params.Left == nil || params.Left == ""
 
 		case OpNotEmpty:
-			result = !(params.Left == nil || params.Left == "")
+			result = params.Left != nil && params.Left != ""
 
 		default:
 			return nil, fmt.Errorf("unknown operator: %s", params.Operator)

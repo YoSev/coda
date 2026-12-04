@@ -1,6 +1,7 @@
 package fn
 
 import (
+	"context"
 	"encoding/json"
 	"math"
 
@@ -73,7 +74,7 @@ type mathStruct struct {
 	Amount float64 `json:"amount" yaml:"amount"`
 }
 
-func (f *fnMath) inc(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnMath) inc(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *mathStruct) (json.RawMessage, error) {
 		params.Amount = math.Max(1, params.Amount)
 		params.Value += params.Amount
@@ -81,7 +82,7 @@ func (f *fnMath) inc(j json.RawMessage) (json.RawMessage, error) {
 	})
 }
 
-func (f *fnMath) dec(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnMath) dec(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *mathStruct) (json.RawMessage, error) {
 		params.Amount = math.Max(1, params.Amount)
 		params.Value -= params.Amount
@@ -89,7 +90,7 @@ func (f *fnMath) dec(j json.RawMessage) (json.RawMessage, error) {
 	})
 }
 
-func (f *fnMath) multiply(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnMath) multiply(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *mathStruct) (json.RawMessage, error) {
 		params.Amount = math.Max(1, params.Amount)
 		params.Value *= params.Amount
@@ -97,7 +98,7 @@ func (f *fnMath) multiply(j json.RawMessage) (json.RawMessage, error) {
 	})
 }
 
-func (f *fnMath) divide(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnMath) divide(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *mathStruct) (json.RawMessage, error) {
 		params.Amount = math.Max(1, params.Amount)
 		params.Value /= params.Amount
@@ -105,7 +106,7 @@ func (f *fnMath) divide(j json.RawMessage) (json.RawMessage, error) {
 	})
 }
 
-func (f *fnMath) modulo(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnMath) modulo(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *mathStruct) (json.RawMessage, error) {
 		return utils.ReturnRaw(math.Mod(params.Value, params.Amount)), nil
 	})

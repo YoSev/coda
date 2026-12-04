@@ -9,7 +9,8 @@
       "properties": {
         "logs": { "type": "boolean" },
         "stats": { "type": "boolean" },
-        "extended": { "type": "boolean" }
+        "extended": { "type": "boolean" },
+        "maxSteps": { "type": "integer", "minimum": 1 }
       },
       "additionalProperties": false,
       "required": []
@@ -25,9 +26,7 @@
       "required": []
     },
     "operations": {
-      "type": "object",
-      "additionalProperties": true,
-      "required": []
+      "type": "object"
     }
   },
   "additionalProperties": false
