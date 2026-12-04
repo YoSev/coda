@@ -4,10 +4,12 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
 	"github.com/xeipuuv/gojsonschema"
+	"github.com/yosev/coda/pkg/fn"
 )
 
 //go:embed coda.schema.json
@@ -15,14 +17,14 @@ var jsonSchemaRaw string
 var jsonSchema = &Schema{}
 
 type Schema struct {
-	Schema               string                            `json:"$schema"`
-	Title                string                            `json:"title,omitempty"`
-	Version              string                            `json:"version,omitempty"`
-	Type                 string                            `json:"type"`
-	Properties           SchemaProperties                  `json:"properties"`
-	Required             []string                          `json:"required,omitempty"`
-	AdditionalProperties bool                              `json:"additionalProperties"`
-	Defs                 map[string]map[string]interface{} `json:"$defs,omitempty"`
+	Schema               string                    `json:"$schema"`
+	Title                string                    `json:"title,omitempty"`
+	Version              string                    `json:"version,omitempty"`
+	Type                 string                    `json:"type"`
+	Properties           SchemaProperties          `json:"properties"`
+	Required             []string                  `json:"required,omitempty"`
+	AdditionalProperties bool                      `json:"additionalProperties"`
+	Defs                 map[string]map[string]any `json:"$defs,omitempty"`
 }
 
 type SchemaProperties struct {
@@ -50,35 +52,15 @@ type SchemaSecretsProperty struct {
 	AdditionalProperties bool     `json:"additionalProperties"`
 }
 
+// SchemaOperationsProperty describes the "operations" object: every value
+// (one per operation uid) must match AdditionalProperties.
 type SchemaOperationsProperty struct {
-	Type  string            `json:"type"`
-	Items *SchemaItemsField `json:"items"`
+	Type                 string     `json:"type"`
+	AdditionalProperties *SchemaRef `json:"additionalProperties"`
 }
 
-type SchemaItemsField struct {
+type SchemaRef struct {
 	Ref string `json:"$ref"`
-}
-
-type SchemaOperationAction struct {
-	Type  string   `json:"type"`
-	Enum  []string `json:"enum,omitempty"`
-	Const string   `json:"const,omitempty"`
-}
-
-type SchemaOperationStore struct {
-	Type string `json:"type"`
-}
-
-type SchemaOperationParamsWrapper struct {
-	Properties           map[string]SchemaOperationParams `json:"properties"`
-	Required             []string                         `json:"required,omitempty"`
-	AdditionalProperties bool                             `json:"additionalProperties"`
-}
-
-type SchemaOperationParams struct {
-	Type  []string `json:"type,omitempty"`
-	Enum  []string `json:"enum,omitempty"`
-	Const string   `json:"const,omitempty"`
 }
 
 func init() {
@@ -113,127 +95,133 @@ func (c *Coda) validateSchema(input string) error {
 		return err
 	}
 	if !result.Valid() {
-		return fmt.Errorf("invalid JSON: %s", result.Errors())
+		return fmt.Errorf("invalid JSON: %s", strings.Join(schemaErrorMessages(result.Errors()), "; "))
 	}
 	return nil
 }
 
+// schemaErrorMessages drops the generic errors the per-action if/then rules
+// add on top of the actual problem ("Must validate "then" as "if" was valid",
+// "Must validate all the schemas (allOf)").
+func schemaErrorMessages(errs []gojsonschema.ResultError) []string {
+	messages := []string{}
+	for _, e := range errs {
+		if e.Type() == "condition_then" || e.Type() == "number_all_of" {
+			continue
+		}
+		messages = append(messages, e.String())
+	}
+	if len(messages) == 0 { // only generic errors: show them rather than nothing
+		for _, e := range errs {
+			messages = append(messages, e.String())
+		}
+	}
+	return messages
+}
+
 // populateSchema fills the Schema struct with operation definitions and properties.
+//
+// Every value of "operations" must match $defs/Operation. That definition
+// restricts "action" to the known actions and, through one if/then rule per
+// action, validates the rest of the operation against $defs/Operation_<action>.
+// Compared to a plain anyOf over all actions, this reports the error of the
+// matching action (e.g. "params.left: Invalid type") instead of "must match
+// one of anyOf".
 func (s *Schema) populateSchema(version string) {
 	s.Version = version
-	s.Defs = map[string]map[string]interface{}{}
-	s.Properties.Operations = &SchemaOperationsProperty{
-		Type: "object",
-	}
+	s.Defs = map[string]map[string]any{}
 
-	// Collect all specific operation definitions
-	unifiedAnyOf := []map[string]interface{}{}
+	actions := slices.Sorted(maps.Keys(fns.GetFns())) // deterministic output
+	rules := make([]any, 0, len(actions))
 
-	for _, operation := range fns.GetFns() {
-		paramDefinitions := map[string]SchemaOperationParams{}
-		requiredParamNames := []string{}
+	for _, action := range actions {
+		defName := "Operation_" + action
+		s.Defs[defName] = operationSchema(action, fns.GetFns()[action])
 
-		for _, parameter := range operation.Parameters {
-			param := SchemaOperationParams{Type: []string{"string"}}
-			if parameter.Type != "" {
-				if parameter.Type == "any" {
-					param.Type = []string{}
-				} else if len(strings.Split(parameter.Type, ",")) > 1 {
-					param.Type = strings.Split(parameter.Type, ",")
-				} else {
-					param.Type = []string{parameter.Type}
-				}
-			}
-			if len(param.Type) > 0 && !slices.Contains(param.Type, "string") {
-				param.Type = append(param.Type, "string") // Ensure string is always included to support $wildcards
-
-			}
-			if parameter.Enum != nil {
-				param.Enum = parameter.Enum
-			}
-			paramDefinitions[parameter.Name] = param
-			if parameter.Mandatory {
-				requiredParamNames = append(requiredParamNames, parameter.Name)
-			}
-		}
-
-		requiredFields := []string{"action"}
-		if len(requiredParamNames) > 0 {
-			requiredFields = append(requiredFields, "params")
-		}
-
-		defName := "Operation_" + operation.Name
-
-		opSchema := map[string]interface{}{
-			"type": "object",
-			"properties": map[string]interface{}{
-				"action": map[string]interface{}{
-					"type":  "string",
-					"const": operation.Name,
-				},
-				"entrypoint": map[string]string{
-					"type": "boolean",
-				},
-				"store": map[string]string{
-					"type": "string",
-				},
-				"onSuccess": map[string]string{
-					"type": "string",
-				},
-				"onFail": map[string]string{
-					"type": "string",
-				},
-				"async": map[string]string{
-					"type": "boolean",
-				},
+		rules = append(rules, map[string]any{
+			"if": map[string]any{
+				"properties": map[string]any{"action": map[string]any{"const": action}},
+				"required":   []string{"action"},
 			},
-			"required":             requiredFields,
-			"additionalProperties": false,
-		}
-
-		if len(paramDefinitions) > 0 {
-			paramProps := map[string]interface{}{}
-			for k, v := range paramDefinitions {
-				prop := map[string]interface{}{}
-				if len(v.Type) != 0 {
-					prop["type"] = v.Type
-				}
-				if len(v.Enum) > 0 {
-					prop["enum"] = v.Enum
-				}
-				if v.Const != "" {
-					prop["const"] = v.Const
-				}
-				paramProps[k] = prop
-			}
-
-			opSchema["properties"].(map[string]interface{})["params"] = map[string]interface{}{
-				"type":                 "object",
-				"properties":           paramProps,
-				"required":             requiredParamNames,
-				"additionalProperties": false,
-			}
-		}
-
-		// Add operation to $defs
-		s.Defs[defName] = opSchema
-
-		// Add ref to unified Operation.anyOf
-		unifiedAnyOf = append(unifiedAnyOf, map[string]interface{}{
-			"$ref": "#/$defs/" + defName,
+			"then": map[string]any{"$ref": "#/$defs/" + defName},
 		})
 	}
 
-	// Final unified Operation definition
-	s.Defs["Operation"] = map[string]interface{}{
-		"type": "object",
-		"additionalProperties": map[string]interface{}{
-			"anyOf": unifiedAnyOf,
+	s.Defs["Operation"] = map[string]any{
+		"type":     "object",
+		"required": []string{"action"},
+		"properties": map[string]any{
+			"action": map[string]any{"type": "string", "enum": actions},
 		},
+		"allOf": rules,
 	}
 
-	// Assign operations.items to $ref Operation
-	s.Properties.Operations.Items = &SchemaItemsField{
-		Ref: "#/$defs/Operation",
+	s.Properties.Operations = &SchemaOperationsProperty{
+		Type:                 "object",
+		AdditionalProperties: &SchemaRef{Ref: "#/$defs/Operation"},
 	}
+}
+
+// operationSchema builds the schema of a single operation using the given action.
+func operationSchema(action string, entry *fn.FnEntry) map[string]any {
+	properties := map[string]any{
+		"action":     map[string]any{"type": "string", "const": action},
+		"entrypoint": map[string]string{"type": "boolean"},
+		"store":      map[string]string{"type": "string"},
+		"onSuccess":  map[string]string{"type": "string"},
+		"onFail":     map[string]string{"type": "string"},
+		"async":      map[string]string{"type": "boolean"},
+	}
+	required := []string{"action"}
+
+	paramProps := map[string]any{}
+	requiredParams := []string{}
+	for _, parameter := range entry.Parameters {
+		paramProps[parameter.Name] = parameterSchema(parameter)
+		if parameter.Mandatory {
+			requiredParams = append(requiredParams, parameter.Name)
+		}
+	}
+	if len(requiredParams) > 0 {
+		required = append(required, "params")
+	}
+	// operations without parameters may still send an empty params object
+	properties["params"] = map[string]any{
+		"type":                 "object",
+		"properties":           paramProps,
+		"required":             requiredParams,
+		"additionalProperties": false,
+	}
+
+	return map[string]any{
+		"type":                 "object",
+		"properties":           properties,
+		"required":             required,
+		"additionalProperties": false,
+	}
+}
+
+// parameterSchema converts a parameter definition. An empty type means
+// "string", "any" allows every type, and "a,b" allows several types. Strings
+// are always allowed, so ${...} variables can be used for every parameter.
+func parameterSchema(parameter fn.FnParameter) map[string]any {
+	prop := map[string]any{}
+
+	switch {
+	case parameter.Type == "any":
+		// no type restriction
+	case parameter.Type == "":
+		prop["type"] = []string{"string"}
+	default:
+		types := strings.Split(parameter.Type, ",")
+		if !slices.Contains(types, "string") {
+			types = append(types, "string")
+		}
+		prop["type"] = types
+	}
+
+	if len(parameter.Enum) > 0 {
+		prop["enum"] = parameter.Enum
+	}
+	return prop
 }

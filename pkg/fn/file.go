@@ -70,6 +70,15 @@ func (f *fnFile) init(fn *Fn) {
 			{Name: "source", Description: "The path of the file to read", Mandatory: true},
 		},
 	})
+	fn.register("file.open", &FnEntry{
+		Handler:     f.open,
+		Name:        "Open file",
+		Description: "Open a file with its default application; returns the absolute path",
+		Category:    f.category,
+		Parameters: []FnParameter{
+			{Name: "source", Description: "The path of the file to open", Mandatory: true},
+		},
+	})
 	fn.register("file.write", &FnEntry{
 		Handler:     f.write,
 		Name:        "Write file",

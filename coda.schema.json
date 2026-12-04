@@ -25,9 +25,7 @@
       "required": []
     },
     "operations": {
-      "type": "object",
-      "additionalProperties": true,
-      "required": []
+      "type": "object"
     }
   },
   "additionalProperties": false
