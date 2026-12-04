@@ -50,7 +50,7 @@ const (
 // Coda is the main struct for the coda engine
 type Coda struct {
 	Coda       *CodaSettings              `json:"coda,omitempty" yaml:"coda,omitempty"`   // optional
-	Logs       []string                   `json:"logs,omitempty" yaml:"logs,omitempty"`   // optional
+	Logs       []LogEntry                 `json:"logs,omitempty" yaml:"logs,omitempty"`   // optional
 	Stats      *CodaStats                 `json:"stats,omitempty" yaml:"stats,omitempty"` // optional
 	Store      map[string]json.RawMessage `json:"store" yaml:"store"`
 	Secrets    map[string]json.RawMessage `json:"secrets" yaml:"secrets"`
@@ -59,12 +59,13 @@ type Coda struct {
 	Fn        *fn.Fn
 	source    source
 	mutex     sync.RWMutex
+	logMutex  sync.Mutex
 	blacklist []fn.FnCategory `json:"-" yaml:"-"`
 }
 
 type codaDTO struct {
 	Coda       *CodaSettings              `json:"coda,omitempty" yaml:"coda,omitempty"`
-	Logs       []string                   `json:"logs,omitempty" yaml:"logs,omitempty"`
+	Logs       []LogEntry                 `json:"logs,omitempty" yaml:"logs,omitempty"`
 	Stats      *CodaStats                 `json:"stats,omitempty" yaml:"stats,omitempty"`
 	Store      map[string]json.RawMessage `json:"store" yaml:"store"`
 	Operations map[string]Operation       `json:"operations,omitempty" yaml:"operations,omitempty"`
@@ -88,7 +89,7 @@ func (c *Coda) ToDto() *codaDTO {
 
 	if c.Coda != nil {
 		if c.Coda.Logs {
-			out.Logs = c.Logs
+			out.Logs = c.logs()
 		}
 		if c.Coda.Stats {
 			out.Stats = c.Stats
@@ -160,7 +161,7 @@ func new() *Coda {
 			Stats:    false,
 			Extended: false,
 		},
-		Logs:       []string{},
+		Logs:       []LogEntry{},
 		Store:      make(map[string]json.RawMessage),
 		Operations: make(map[string]Operation),
 

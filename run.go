@@ -3,6 +3,7 @@ package coda
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -41,7 +42,7 @@ func (c *Coda) runOperations(uid string) (string, error) {
 			return uid, fmt.Errorf("operation with UID %s not found", uid)
 		}
 
-		err := c.executeOperation(op)
+		err := c.executeOperation(uid, op)
 		if err != nil {
 			c.Stats.OperationsFailedTotal++
 			if op.OnFail == "" {
@@ -60,58 +61,87 @@ func (c *Coda) runOperations(uid string) (string, error) {
 	return uid, nil
 }
 
-func (c *Coda) executeOperation(op Operation) error {
-	if action, ok := fns.GetFns()[op.Action]; !ok {
-		return fmt.Errorf("unknown action: %s", op.Action)
-	} else {
-		if c.isBlacklisted(action.Category) {
-			c.Stats.OperationsBlacklistedTotal++
-			return fmt.Errorf("category of operation '%s' is disabled (%s)", op.Action, action.Category)
-		}
-		start := time.Now()
-		defer func() {
-			since := time.Since(start)
-			c.Stats.OperationsTotal++
-			c.Stats.OperationsRuntimeTotalMs += float64(since.Milliseconds())
-			c.debug(fmt.Sprintf("executed operation '%s' after %s", action.Name, since))
-		}()
-		p, err := c.resolveVariables(op.Params)
-		if err != nil {
-			c.Stats.VariablesFailedTotal++
-			return fmt.Errorf("failed to resolve variables: %v", err)
-		}
-		op.Params = p
+// executeOperation runs a single operation and writes exactly one log entry
+// for it. For async operations the entry is written once the operation has
+// finished, so their failures show up in the logs as well.
+func (c *Coda) executeOperation(uid string, op Operation) error {
+	start := time.Now()
 
-		execWithLock := func() error {
-			result, err := action.Handler(op.Params)
-			if err != nil {
-				return err
-			}
-
-			// delay locking to make this routine non-blocking during the actual execution
-			c.mutex.Lock()
-			defer c.mutex.Unlock()
-
-			if op.Store != "" && len(result) != 0 {
-				// check if the result should be stored in a JSON path
-				if strings.Contains(op.Store, ".") {
-					err := c.storeNestedJSONValue(op.Store, result)
-					if err != nil {
-						return fmt.Errorf("failed to store nested value: %v", err)
-					}
-				} else {
-					c.Store[op.Store] = result
-				}
-			}
-			return nil
-		}
-
-		if op.Async {
-			go execWithLock()
-			return nil
-		}
-		return execWithLock()
+	action, ok := fns.GetFns()[op.Action]
+	if !ok {
+		err := fmt.Errorf("unknown action: %s", op.Action)
+		c.logOperation(uid, op, nil, start, err)
+		return err
 	}
+	if c.isBlacklisted(action.Category) {
+		c.Stats.OperationsBlacklistedTotal++
+		err := fmt.Errorf("category of operation '%s' is disabled (%s)", op.Action, action.Category)
+		c.logOperation(uid, op, action, start, err)
+		return err
+	}
+	defer func() {
+		c.Stats.OperationsTotal++
+		c.Stats.OperationsRuntimeTotalMs += float64(time.Since(start).Milliseconds())
+	}()
+
+	p, err := c.resolveVariables(op.Params)
+	if err != nil {
+		c.Stats.VariablesFailedTotal++
+		err = fmt.Errorf("failed to resolve variables: %v", err)
+		c.logOperation(uid, op, action, start, err)
+		return err
+	}
+	op.Params = p
+
+	execAndLog := func() error {
+		err := c.execAndStore(action, op)
+		c.logOperation(uid, op, action, start, err)
+		return err
+	}
+
+	if op.Async {
+		go execAndLog()
+		return nil
+	}
+	return execAndLog()
+}
+
+// execAndStore calls the operation's function and stores its result.
+func (c *Coda) execAndStore(action *fn.FnEntry, op Operation) error {
+	result, err := c.callHandler(action, op.Params)
+	if err != nil {
+		return err
+	}
+
+	// delay locking to make this routine non-blocking during the actual execution
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+
+	if op.Store != "" && len(result) != 0 {
+		// check if the result should be stored in a JSON path
+		if strings.Contains(op.Store, ".") {
+			if err := c.storeNestedJSONValue(op.Store, result); err != nil {
+				return fmt.Errorf("failed to store nested value: %v", err)
+			}
+		} else {
+			c.Store[op.Store] = result
+		}
+	}
+	return nil
+}
+
+// callHandler runs the function, handing a snapshot of store and secrets to
+// functions that ask for it.
+func (c *Coda) callHandler(action *fn.FnEntry, params json.RawMessage) (json.RawMessage, error) {
+	if action.EnvHandler == nil {
+		return action.Handler(params)
+	}
+
+	c.mutex.RLock()
+	env := &fn.FnEnv{Store: maps.Clone(c.Store), Secrets: maps.Clone(c.Secrets)}
+	c.mutex.RUnlock()
+
+	return action.EnvHandler(env, params)
 }
 
 func (c *Coda) storeNestedJSONValue(path string, value json.RawMessage) error {

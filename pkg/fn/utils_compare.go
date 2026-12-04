@@ -20,9 +20,12 @@ func (f *fnCompare) init(fn *Fn) {
 		Description: "Compares two values using various operators (eq, gt, lt, contains, empty).",
 		Category:    f.category,
 		Parameters: []FnParameter{
-			{Name: "left", Mandatory: true},
-			{Name: "operator", Mandatory: true},
-			{Name: "right", Mandatory: false},
+			{Name: "left", Description: "The left value", Type: "any", Mandatory: true},
+			{Name: "operator", Description: "The comparison operator", Mandatory: true, Enum: []string{
+				string(OpEq), string(OpNe), string(OpGt), string(OpGte), string(OpLt), string(OpLte),
+				string(OpContains), string(OpEmpty), string(OpNotEmpty),
+			}},
+			{Name: "right", Description: "The right value (not needed for empty / not_empty)", Type: "any", Mandatory: false},
 		},
 	})
 }

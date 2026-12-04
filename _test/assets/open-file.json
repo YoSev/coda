@@ -1,0 +1,21 @@
+{
+  "coda": {
+    "logs": true
+  },
+  "store": {
+    "file": "./README.md"
+  },
+  "operations": {
+    "open": {
+      "entrypoint": true,
+      "action": "file.open",
+      "params": { "source": "${store.file}" },
+      "store": "opened",
+      "onFail": "failed"
+    },
+    "failed": {
+      "action": "io.stderr",
+      "params": { "value": "could not open ${store.file}" }
+    }
+  }
+}

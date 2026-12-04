@@ -55,6 +55,9 @@ func (f *fnTime) init(fn *Fn) {
 		Name:        "Sleep",
 		Description: "Pauses execution for a specified duration in milliseconds",
 		Category:    f.category,
+		Parameters: []FnParameter{
+			{Name: "value", Description: "The duration to sleep in milliseconds", Type: "integer", Mandatory: true},
+		},
 	})
 }
 
