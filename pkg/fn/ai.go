@@ -39,7 +39,7 @@ type openAIStruct struct {
 	Attachments []string `json:"attachments" yaml:"attachments"`
 }
 
-func (f *fnAi) openAI(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnAi) openAI(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *openAIStruct) (json.RawMessage, error) {
 		apiKey := params.ApiKey
 		modelName := params.Model
@@ -49,7 +49,7 @@ func (f *fnAi) openAI(j json.RawMessage) (json.RawMessage, error) {
 			openai.WithModel(modelName),
 		)
 		if err != nil {
-			return nil, fmt.Errorf("failed to initialize LLM: %v\n", err)
+			return nil, fmt.Errorf("failed to initialize LLM: %w", err)
 		}
 
 		messages := []llms.MessageContent{}
@@ -71,7 +71,7 @@ func (f *fnAi) openAI(j json.RawMessage) (json.RawMessage, error) {
 			} else {
 				fileContent, err := os.ReadFile(attachment)
 				if err != nil {
-					return nil, fmt.Errorf("failed to read attachment: %v\n", err)
+					return nil, fmt.Errorf("failed to read attachment: %w", err)
 				}
 				userParts = append(userParts, llms.BinaryPart("application/octet-stream", fileContent))
 			}
@@ -89,12 +89,12 @@ func (f *fnAi) openAI(j json.RawMessage) (json.RawMessage, error) {
 
 		payloadBytes, err := json.Marshal(payload)
 		if err != nil {
-			return nil, fmt.Errorf("failed to serialize payload: %v\n", err)
+			return nil, fmt.Errorf("failed to serialize payload: %w", err)
 		}
 
-		response, err := llm.Call(context.Background(), string(payloadBytes))
+		response, err := llm.Call(ctx, string(payloadBytes))
 		if err != nil {
-			return nil, fmt.Errorf("error during LLM call: %v\n", err)
+			return nil, fmt.Errorf("error during LLM call: %w", err)
 		}
 
 		return utils.ReturnRaw(response), nil

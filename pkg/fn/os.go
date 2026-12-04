@@ -2,11 +2,15 @@ package fn
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/yosev/coda/internal/utils"
 )
@@ -51,11 +55,11 @@ func (f *fnOs) init(fn *Fn) {
 	})
 }
 
-func (f *fnOs) os(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnOs) os(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.ReturnRaw(runtime.GOOS), nil
 }
 
-func (f *fnOs) arch(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnOs) arch(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.ReturnRaw(runtime.GOARCH), nil
 }
 
@@ -64,16 +68,26 @@ type cmdParams struct {
 	Arguments []string `json:"arguments" yaml:"arguments"`
 }
 
-func (f *fnOs) exec(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnOs) exec(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *cmdParams) (json.RawMessage, error) {
-		cmd := exec.Command(params.Command, params.Arguments...)
+		cmd := exec.CommandContext(ctx, params.Command, params.Arguments...)
+		cmd.WaitDelay = execWaitDelay
 		var stdOutBuffer bytes.Buffer
 		var stdErrBuffer bytes.Buffer
 		cmd.Stdout = &stdOutBuffer
 		cmd.Stderr = &stdErrBuffer
 
 		err := cmd.Run()
+		stdout := strings.Trim(stdOutBuffer.String(), "\n")
+		stderr := strings.Trim(stdErrBuffer.String(), "\n")
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("command %s was stopped: %w", params.Command, ctx.Err())
+			}
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				return nil, fmt.Errorf("command %s exited with code %d%s", params.Command, exitErr.ExitCode(), outputSuffix(stdout, stderr))
+			}
 			return nil, err
 		}
 
@@ -81,13 +95,28 @@ func (f *fnOs) exec(j json.RawMessage) (json.RawMessage, error) {
 			StdOut string `json:"stdout" yaml:"stdout"`
 			StdErr string `json:"stderr" yaml:"stderr"`
 			Code   int    `json:"code" yaml:"code"`
-		}{StdOut: strings.Trim(stdOutBuffer.String(), "\n"), StdErr: strings.Trim(stdErrBuffer.String(), "\n"), Code: cmd.ProcessState.ExitCode()}
+		}{StdOut: stdout, StdErr: stderr, Code: cmd.ProcessState.ExitCode()}
 
 		return utils.ReturnRaw(res), nil
 	})
 }
 
-func (f *fnOs) env(j json.RawMessage) (json.RawMessage, error) {
+// execWaitDelay is how long to wait for the output pipes to close once a
+// canceled command was killed.
+const execWaitDelay = 2 * time.Second
+
+// outputSuffix appends the command's output to an error message, preferring stderr.
+func outputSuffix(stdout, stderr string) string {
+	switch {
+	case stderr != "":
+		return ": " + stderr
+	case stdout != "":
+		return ": " + stdout
+	}
+	return ""
+}
+
+func (f *fnOs) env(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *stdParams) (json.RawMessage, error) {
 		return utils.ReturnRaw(os.Getenv(params.Value)), nil
 	})

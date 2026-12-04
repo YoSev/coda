@@ -1,6 +1,7 @@
 package coda
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -27,6 +28,23 @@ type CodaSettings struct {
 
 	// Return the coda settings and operations
 	Extended bool `json:"extended" yaml:"extended"` // optional
+
+	// Maximum number of operations a run may execute (default 10000). Stops
+	// workflows that loop forever through their onSuccess / onFail links.
+	MaxSteps int `json:"maxSteps,omitempty" yaml:"maxSteps,omitempty"` // optional
+}
+
+// DefaultMaxSteps applies when CodaSettings.MaxSteps is not set.
+const DefaultMaxSteps = 10000
+
+// Retry makes an operation try its function again when it fails.
+type Retry struct {
+	// Number of retries after the first attempt.
+	Max int `json:"max" yaml:"max"`
+	// Milliseconds to wait before the first retry.
+	Delay int `json:"delay,omitempty" yaml:"delay,omitempty"`
+	// Factor the delay is multiplied with after every retry (default 1: constant delay).
+	Backoff float64 `json:"backoff,omitempty" yaml:"backoff,omitempty"`
 }
 
 // Operation is a single operation to be executed
@@ -38,6 +56,8 @@ type Operation struct {
 	OnSuccess  string          `json:"onSuccess,omitempty" yaml:"onSuccess,omitempty"`   // optional
 	OnFail     string          `json:"onFail,omitempty" yaml:"onFail,omitempty"`         // optional
 	Async      bool            `json:"async,omitempty" yaml:"async,omitempty"`           // optional
+	Timeout    int             `json:"timeout,omitempty" yaml:"timeout,omitempty"`       // optional, milliseconds per attempt
+	Retry      *Retry          `json:"retry,omitempty" yaml:"retry,omitempty"`           // optional
 }
 
 type source string
@@ -50,21 +70,24 @@ const (
 // Coda is the main struct for the coda engine
 type Coda struct {
 	Coda       *CodaSettings              `json:"coda,omitempty" yaml:"coda,omitempty"`   // optional
-	Logs       []string                   `json:"logs,omitempty" yaml:"logs,omitempty"`   // optional
+	Logs       []LogEntry                 `json:"logs,omitempty" yaml:"logs,omitempty"`   // optional
 	Stats      *CodaStats                 `json:"stats,omitempty" yaml:"stats,omitempty"` // optional
 	Store      map[string]json.RawMessage `json:"store" yaml:"store"`
 	Secrets    map[string]json.RawMessage `json:"secrets" yaml:"secrets"`
 	Operations map[string]Operation       `json:"operations,omitempty" yaml:"operations,omitempty"` // mandatory
 
-	Fn        *fn.Fn
-	source    source
-	mutex     sync.RWMutex
-	blacklist []fn.FnCategory `json:"-" yaml:"-"`
+	Fn         *fn.Fn `json:"-" yaml:"-"`
+	source     source
+	mutex      sync.RWMutex
+	logMutex   sync.Mutex
+	statsMutex sync.Mutex
+	async      sync.WaitGroup // async operations still running
+	blacklist  []fn.FnCategory
 }
 
 type codaDTO struct {
 	Coda       *CodaSettings              `json:"coda,omitempty" yaml:"coda,omitempty"`
-	Logs       []string                   `json:"logs,omitempty" yaml:"logs,omitempty"`
+	Logs       []LogEntry                 `json:"logs,omitempty" yaml:"logs,omitempty"`
 	Stats      *CodaStats                 `json:"stats,omitempty" yaml:"stats,omitempty"`
 	Store      map[string]json.RawMessage `json:"store" yaml:"store"`
 	Operations map[string]Operation       `json:"operations,omitempty" yaml:"operations,omitempty"`
@@ -75,9 +98,30 @@ func New() *Coda {
 	return new()
 }
 
-// Run executes the coda operations and returns any error encountered
+// Register adds a custom function that workflows can call as an
+// operation's "action". Register functions at program start, before
+// workflows are loaded: the JSON schema used to validate workflows is
+// regenerated to include them. See fn.FnEntry for how to describe a function.
+//
+// The registry is shared by all Coda instances.
+func Register(name string, entry *fn.FnEntry) error {
+	if err := fns.Register(name, entry); err != nil {
+		return err
+	}
+	resetSchema()
+	return nil
+}
+
+// Run executes the coda operations and returns any error encountered.
+// It returns once all operations, async ones included, have finished.
 func (c *Coda) Run() error {
-	return c.run()
+	return c.run(context.Background())
+}
+
+// RunContext is Run with a context: canceling ctx stops the run and the
+// operations still running.
+func (c *Coda) RunContext(ctx context.Context) error {
+	return c.run(ctx)
 }
 
 func (c *Coda) ToDto() *codaDTO {
@@ -88,10 +132,10 @@ func (c *Coda) ToDto() *codaDTO {
 
 	if c.Coda != nil {
 		if c.Coda.Logs {
-			out.Logs = c.Logs
+			out.Logs = c.logs()
 		}
 		if c.Coda.Stats {
-			out.Stats = c.Stats
+			out.Stats = c.statsSnapshot()
 		}
 		if c.Coda.Extended {
 			out.Coda = c.Coda
@@ -113,8 +157,8 @@ func (c *Coda) Marshal() ([]byte, error) {
 
 // Blacklist categories of operations for this run
 func (c *Coda) Blacklist(category fn.FnCategory) {
-	c.mutex.RLock()
-	defer c.mutex.RUnlock()
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
 	c.blacklist = append(c.blacklist, category)
 }
 
@@ -141,10 +185,16 @@ func (c *Coda) FromYaml(y string) (*Coda, error) {
 		return nil, fmt.Errorf("input is not a valid YAML string")
 	}
 
-	// TODO add schema validation for yaml
-	c.source = SOURCE_YAML // set source to JSON
-	err := yaml.Unmarshal([]byte(y), c)
+	j, err := yaml.YAMLToJSON([]byte(y))
 	if err != nil {
+		return nil, err
+	}
+	if err := c.validateSchema(string(j)); err != nil {
+		return nil, err
+	}
+
+	c.source = SOURCE_YAML // set source to YAML
+	if err := json.Unmarshal(j, c); err != nil {
 		return nil, err
 	}
 
@@ -160,7 +210,7 @@ func new() *Coda {
 			Stats:    false,
 			Extended: false,
 		},
-		Logs:       []string{},
+		Logs:       []LogEntry{},
 		Store:      make(map[string]json.RawMessage),
 		Operations: make(map[string]Operation),
 

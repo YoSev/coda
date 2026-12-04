@@ -1,6 +1,7 @@
 package fn
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 
@@ -33,7 +34,7 @@ type shoutrrrStruct struct {
 	Parameters *types.Params `json:"parameters,omitempty" yaml:"parameters,omitempty"`
 }
 
-func (f *fnMessage) shoutrrr(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnMessage) shoutrrr(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *shoutrrrStruct) (json.RawMessage, error) {
 		sender, err := shoutrrr.CreateSender(params.Urls...)
 		if err != nil {

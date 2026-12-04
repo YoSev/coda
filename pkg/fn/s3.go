@@ -72,9 +72,9 @@ type s3Params struct {
 }
 
 // UploadToS3 uploads a single file or folder to an S3-compatible bucket
-func (f *fnS3) upload(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnS3) upload(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *s3Params) (json.RawMessage, error) {
-		client, err := buildS3Client(params)
+		client, err := buildS3Client(ctx, params)
 		if err != nil {
 			return nil, err
 		}
@@ -109,7 +109,7 @@ func (f *fnS3) upload(j json.RawMessage) (json.RawMessage, error) {
 				}
 
 				key := filepath.ToSlash(filepath.Join(prefix, relPath))
-				if err := uploadFile(client, params.Bucket, path, key); err != nil {
+				if err := uploadFile(ctx, client, params.Bucket, path, key); err != nil {
 					return err
 				}
 				uploaded = append(uploaded, key)
@@ -123,7 +123,7 @@ func (f *fnS3) upload(j json.RawMessage) (json.RawMessage, error) {
 			if params.RemotePath != "" {
 				key = filepath.ToSlash(params.RemotePath)
 			}
-			if err := uploadFile(client, params.Bucket, params.LocalPath, key); err != nil {
+			if err := uploadFile(ctx, client, params.Bucket, params.LocalPath, key); err != nil {
 				return nil, err
 			}
 			uploaded = append(uploaded, key)
@@ -137,9 +137,9 @@ func (f *fnS3) upload(j json.RawMessage) (json.RawMessage, error) {
 }
 
 // DownloadFromS3 downloads a file or folder from S3 to the local filesystem
-func (f *fnS3) download(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnS3) download(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *s3Params) (json.RawMessage, error) {
-		client, err := buildS3Client(params)
+		client, err := buildS3Client(ctx, params)
 		if err != nil {
 			return nil, err
 		}
@@ -162,7 +162,7 @@ func (f *fnS3) download(j json.RawMessage) (json.RawMessage, error) {
 			})
 
 			if paginator.HasMorePages() {
-				page, err := paginator.NextPage(context.TODO())
+				page, err := paginator.NextPage(ctx)
 				if err == nil && len(page.Contents) > 0 {
 					isFolder = true
 					prefix = testPrefix
@@ -177,7 +177,7 @@ func (f *fnS3) download(j json.RawMessage) (json.RawMessage, error) {
 		if !isFolder {
 			// === Single file download ===
 			target := params.LocalPath
-			if err := downloadFile(client, params.Bucket, remotePath, target); err != nil {
+			if err := downloadFile(ctx, client, params.Bucket, remotePath, target); err != nil {
 				return nil, fmt.Errorf("failed to download file '%s': %w", remotePath, err)
 			}
 			return json.Marshal(map[string]interface{}{
@@ -198,7 +198,7 @@ func (f *fnS3) download(j json.RawMessage) (json.RawMessage, error) {
 		})
 
 		for paginator.HasMorePages() {
-			page, err := paginator.NextPage(context.TODO())
+			page, err := paginator.NextPage(ctx)
 			if err != nil {
 				return nil, fmt.Errorf("list objects: %w", err)
 			}
@@ -207,7 +207,7 @@ func (f *fnS3) download(j json.RawMessage) (json.RawMessage, error) {
 				key := *obj.Key
 
 				// Skip empty "folder marker" objects
-				if strings.HasSuffix(key, "/") && obj.Size == aws.Int64(0) {
+				if strings.HasSuffix(key, "/") && aws.ToInt64(obj.Size) == 0 {
 					continue
 				}
 
@@ -220,7 +220,7 @@ func (f *fnS3) download(j json.RawMessage) (json.RawMessage, error) {
 				}
 
 				localPath := filepath.Join(params.LocalPath, relPath)
-				if err := downloadFile(client, params.Bucket, key, localPath); err != nil {
+				if err := downloadFile(ctx, client, params.Bucket, key, localPath); err != nil {
 					return nil, fmt.Errorf("failed to download key '%s': %w", key, err)
 				}
 				downloaded = append(downloaded, localPath)
@@ -236,40 +236,30 @@ func (f *fnS3) download(j json.RawMessage) (json.RawMessage, error) {
 
 // Helpers
 
-func buildS3Client(params *s3Params) (*s3.Client, error) {
-	cfg, err := config.LoadDefaultConfig(context.TODO(),
+func buildS3Client(ctx context.Context, params *s3Params) (*s3.Client, error) {
+	cfg, err := config.LoadDefaultConfig(ctx,
 		config.WithRegion(params.Region),
 		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(
 			params.KeyId, params.KeySecret, "")),
-		config.WithEndpointResolverWithOptions(
-			aws.EndpointResolverWithOptionsFunc(func(service, region string, options ...interface{}) (aws.Endpoint, error) {
-				if service == s3.ServiceID {
-					return aws.Endpoint{
-						URL:           params.Endpoint,
-						SigningRegion: params.Region,
-					}, nil
-				}
-				return aws.Endpoint{}, fmt.Errorf("unknown endpoint requested")
-			}),
-		),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load AWS config: %w", err)
 	}
 
 	return s3.NewFromConfig(cfg, func(o *s3.Options) {
+		o.BaseEndpoint = aws.String(params.Endpoint)
 		o.UsePathStyle = true
 	}), nil
 }
 
-func uploadFile(client *s3.Client, bucket, localPath, key string) error {
+func uploadFile(ctx context.Context, client *s3.Client, bucket, localPath, key string) error {
 	file, err := os.Open(localPath)
 	if err != nil {
 		return fmt.Errorf("open file: %w", err)
 	}
 	defer file.Close()
 
-	_, err = client.PutObject(context.TODO(), &s3.PutObjectInput{
+	_, err = client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket: aws.String(bucket),
 		Key:    aws.String(strings.TrimPrefix(key, "/")),
 		Body:   file,
@@ -281,8 +271,8 @@ func uploadFile(client *s3.Client, bucket, localPath, key string) error {
 	return nil
 }
 
-func downloadFile(client *s3.Client, bucket, key, targetPath string) error {
-	resp, err := client.GetObject(context.TODO(), &s3.GetObjectInput{
+func downloadFile(ctx context.Context, client *s3.Client, bucket, key, targetPath string) error {
+	resp, err := client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(bucket),
 		Key:    aws.String(strings.TrimPrefix(key, "/")),
 	})

@@ -118,6 +118,14 @@
       "params": {
         "source": "${store.file.source}.copy.again"
       },
+      "onSuccess": "fileWrite"
+    },
+    "fileWrite": {
+      "action": "file.write",
+      "params": {
+        "destination": "${store.file.source}.write",
+        "value": "written by coda"
+      },
       "onSuccess": "fileDelete2"
     },
     "fileDelete2": {

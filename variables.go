@@ -17,17 +17,13 @@ import (
 )
 
 func (c *Coda) resolveVariables(in json.RawMessage) (json.RawMessage, error) {
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
 	if len(in) == 0 {
 		return in, nil // No input to resolve
 	}
-	defer func() {
-		c.Stats.VariablesTotal++
-	}()
+	c.updateStats(func(s *CodaStats) { s.VariablesTotal++ })
 
-	// Marshal `c` so we can use gjson to query it
-	codaJSON, err := json.Marshal(c)
+	// Marshal a snapshot of `c` so we can use gjson to query it
+	codaJSON, err := c.variableSource()
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal Coda struct: %w", err)
 	}
@@ -47,8 +43,24 @@ func (c *Coda) resolveVariables(in json.RawMessage) (json.RawMessage, error) {
 		return nil, fmt.Errorf("failed to marshal resolved result: %w", err)
 	}
 
-	c.Stats.VariablesSuccessfulTotal++
+	c.updateStats(func(s *CodaStats) { s.VariablesSuccessfulTotal++ })
 	return json.RawMessage(out), nil
+}
+
+// variableSource returns the document variables are evaluated against. Logs
+// and stats are copied under their own locks, since async operations write
+// them concurrently.
+func (c *Coda) variableSource() ([]byte, error) {
+	c.mutex.RLock()
+	defer c.mutex.RUnlock()
+	return json.Marshal(struct {
+		Coda       *CodaSettings              `json:"coda,omitempty"`
+		Logs       []LogEntry                 `json:"logs,omitempty"`
+		Stats      *CodaStats                 `json:"stats,omitempty"`
+		Store      map[string]json.RawMessage `json:"store"`
+		Secrets    map[string]json.RawMessage `json:"secrets"`
+		Operations map[string]Operation       `json:"operations,omitempty"`
+	}{c.Coda, c.logs(), c.statsSnapshot(), c.Store, c.Secrets, c.Operations})
 }
 
 func resolveValue(val any, codaJSON []byte) any {
@@ -70,11 +82,12 @@ func resolveValue(val any, codaJSON []byte) any {
 	}
 }
 
-func resolveString(input string, codaJSON []byte) any {
-	// Updated regex: capture variable path and any filter string (starting with a pipe) until "}"
-	re := regexp.MustCompile(`\${\s*([^}\|]+?)\s*((?:\|[^}]+)+)?\s*}`)
+// variablePattern matches ${path} and ${path | filter:arg | ...}. Inside
+// the filters, a backslash escapes the next character, e.g. \} or \|.
+var variablePattern = regexp.MustCompile(`(?s)\$\{\s*([^}|]+?)\s*(\|(?:\\.|[^}\\])*)?\}`)
 
-	matches := re.FindAllStringSubmatch(input, -1)
+func resolveString(input string, codaJSON []byte) any {
+	matches := variablePattern.FindAllStringSubmatch(input, -1)
 
 	if len(matches) == 1 && strings.TrimSpace(input) == matches[0][0] {
 		path := matches[0][1] // variable path trimmed
@@ -90,44 +103,127 @@ func resolveString(input string, codaJSON []byte) any {
 		filters := parseFilters(match[2])
 
 		val := gjson.GetBytes(codaJSON, path)
-		replacement := fmt.Sprintf("%v", applyFilterChain(val, filters))
-		result = strings.ReplaceAll(result, full, replacement)
+		result = strings.ReplaceAll(result, full, toText(applyFilterChain(val, filters)))
 	}
 
 	return result
 }
 
+// toText converts a value for insertion into a longer string: strings as
+// they are, missing and null values as "", objects and arrays as JSON.
+func toText(v any) string {
+	switch t := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return t
+	case []byte:
+		return string(t)
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Sprintf("%v", v)
+	}
+	return string(b)
+}
+
+// parseFilters parses "| name:arg | name:arg:arg". A backslash escapes the
+// next character, so arguments can contain ":", "|", "}" and spaces at
+// their edges: "replace:\::-" replaces ":" with "-".
 func parseFilters(raw string) []Filter {
 	var filters []Filter
+	raw = trimUnescaped(raw)
+	raw = strings.TrimPrefix(raw, "|")
 	if raw == "" {
 		return filters
 	}
-	// Remove the leading pipe if present.
-	raw = strings.TrimSpace(raw)
-	if strings.HasPrefix(raw, "|") {
-		raw = raw[1:]
-	}
-	// Split on pipes and trim each part.
-	parts := strings.Split(raw, "|")
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
+	for _, part := range splitUnescaped(raw, '|', -1) {
+		part = trimUnescaped(part)
 		if part == "" {
 			continue
 		}
 		// Split filter name and optional argument (e.g., "join" or "join:/")
-		sub := strings.SplitN(part, ":", 2)
+		sub := splitUnescaped(part, ':', 2)
 		f := Filter{Name: strings.TrimSpace(sub[0])}
 		if len(sub) == 2 {
-			f.Arg = strings.TrimSpace(sub[1])
+			f.Arg = trimUnescaped(sub[1])
 		}
 		filters = append(filters, f)
 	}
 	return filters
 }
 
+// Filter is one filter of a variable. Arg is the raw argument text, with
+// escapes still in place.
 type Filter struct {
 	Name string
 	Arg  string
+}
+
+// arg returns the whole argument with escapes resolved.
+func (f Filter) arg() string {
+	return unescape(f.Arg)
+}
+
+// args splits the argument on unescaped ":" into at most n parts (n < 0: no
+// limit) and resolves the escapes of each part.
+func (f Filter) args(n int) []string {
+	if f.Arg == "" {
+		return nil
+	}
+	parts := splitUnescaped(f.Arg, ':', n)
+	for i, p := range parts {
+		parts[i] = unescape(p)
+	}
+	return parts
+}
+
+// splitUnescaped splits s on sep characters that are not escaped with a
+// backslash, into at most n parts (n < 0: no limit). Escapes are kept.
+func splitUnescaped(s string, sep byte, n int) []string {
+	var parts []string
+	last := 0
+	for i := 0; i < len(s); i++ {
+		switch {
+		case s[i] == '\\':
+			i++ // skip the escaped character
+		case s[i] == sep && (n < 0 || len(parts) < n-1):
+			parts = append(parts, s[last:i])
+			last = i + 1
+		}
+	}
+	return append(parts, s[last:])
+}
+
+// trimUnescaped trims whitespace, except a trailing space escaped with a backslash.
+func trimUnescaped(s string) string {
+	s = strings.TrimLeft(s, " \t\n\r")
+	for len(s) > 0 && strings.ContainsRune(" \t\n\r", rune(s[len(s)-1])) {
+		backslashes := 0
+		for i := len(s) - 2; i >= 0 && s[i] == '\\'; i-- {
+			backslashes++
+		}
+		if backslashes%2 == 1 {
+			break // escaped
+		}
+		s = s[:len(s)-1]
+	}
+	return s
+}
+
+// unescape replaces every backslash escape with the escaped character.
+func unescape(s string) string {
+	if !strings.Contains(s, "\\") {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
 
 func applyFilterChain(val gjson.Result, filters []Filter) any {
@@ -144,18 +240,14 @@ func applySingleFilter(val any, filter Filter) any {
 	case "string":
 		return fmt.Sprintf("%v", val)
 	case "substring":
-		if filter.Arg == "" {
-			return val
-		}
-
-		parts := strings.Split(filter.Arg, ":")
+		parts := filter.args(-1)
 		// Expect 1 or 2 numeric args
 		if len(parts) == 0 || len(parts) > 2 {
 			return val
 		}
 
 		// Parse start index
-		start, err := strconv.Atoi(parts[0])
+		start, err := strconv.Atoi(strings.TrimSpace(parts[0]))
 		if err != nil {
 			return val
 		}
@@ -163,7 +255,7 @@ func applySingleFilter(val any, filter Filter) any {
 		// Parse end index if provided
 		end := -1
 		if len(parts) == 2 && parts[1] != "" {
-			if e, err := strconv.Atoi(parts[1]); err == nil {
+			if e, err := strconv.Atoi(strings.TrimSpace(parts[1])); err == nil {
 				end = e
 			}
 		}
@@ -209,12 +301,11 @@ func applySingleFilter(val any, filter Filter) any {
 	case "join":
 		del := ","
 		if filter.Arg != "" {
-			del = filter.Arg
+			del = filter.arg()
 		}
 		// Use reflection to support slices of any type
 		rVal := reflect.ValueOf(val)
 		if rVal.Kind() != reflect.Slice {
-			fmt.Println("join: value is not a slice:", val)
 			return val
 		}
 		parts := make([]string, rVal.Len())
@@ -223,10 +314,7 @@ func applySingleFilter(val any, filter Filter) any {
 		}
 		return strings.Join(parts, del)
 	case "replace":
-		if filter.Arg == "" {
-			return val
-		}
-		parts := strings.SplitN(filter.Arg, ":", 2)
+		parts := filter.args(2)
 		if len(parts) != 2 {
 			return val
 		}
@@ -260,7 +348,7 @@ func applySingleFilter(val any, filter Filter) any {
 		if s, ok := val.(string); ok {
 			del := "."
 			if filter.Arg != "" {
-				del = filter.Arg
+				del = filter.arg()
 			}
 			return strings.Split(s, del)
 		}
@@ -292,7 +380,7 @@ func applySingleFilter(val any, filter Filter) any {
 		}
 	case "jsonDecode":
 		if s, ok := val.(string); ok {
-			var b = make(map[string]interface{})
+			var b any
 			err := json.Unmarshal([]byte(s), &b)
 			if err != nil {
 				return s
@@ -300,13 +388,11 @@ func applySingleFilter(val any, filter Filter) any {
 			return b
 		}
 	case "jsonEncode":
-		if s, ok := val.(any); ok {
-			b, err := json.Marshal(s)
-			if err != nil {
-				return s
-			}
-			return string(b)
+		b, err := json.Marshal(val)
+		if err != nil {
+			return val
 		}
+		return string(b)
 	case "base64Decode":
 		if s, ok := val.(string); ok {
 			b, err := base64.StdEncoding.DecodeString(s)

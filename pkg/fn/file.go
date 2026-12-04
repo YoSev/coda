@@ -1,6 +1,7 @@
 package fn
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -70,6 +71,15 @@ func (f *fnFile) init(fn *Fn) {
 			{Name: "source", Description: "The path of the file to read", Mandatory: true},
 		},
 	})
+	fn.register("file.open", &FnEntry{
+		Handler:     f.open,
+		Name:        "Open file",
+		Description: "Open a file with its default application; returns the absolute path",
+		Category:    f.category,
+		Parameters: []FnParameter{
+			{Name: "source", Description: "The path of the file to open", Mandatory: true},
+		},
+	})
 	fn.register("file.write", &FnEntry{
 		Handler:     f.write,
 		Name:        "Write file",
@@ -86,7 +96,7 @@ type sourceFileParams struct {
 	Source string `json:"source" yaml:"source"`
 }
 
-func (f *fnFile) size(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnFile) size(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *sourceFileParams) (json.RawMessage, error) {
 		fileInfo, err := os.Stat(params.Source)
 		if err != nil {
@@ -97,7 +107,7 @@ func (f *fnFile) size(j json.RawMessage) (json.RawMessage, error) {
 	})
 }
 
-func (f *fnFile) modified(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnFile) modified(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *sourceFileParams) (json.RawMessage, error) {
 		fileInfo, err := os.Stat(params.Source)
 		if err != nil {
@@ -108,10 +118,11 @@ func (f *fnFile) modified(j json.RawMessage) (json.RawMessage, error) {
 	})
 }
 
-func (f *fnFile) delete(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnFile) delete(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *sourceFileParams) (json.RawMessage, error) {
-		os.Remove(params.Source)
-
+		if err := os.Remove(params.Source); err != nil {
+			return nil, err
+		}
 		return nil, nil
 	})
 }
@@ -121,7 +132,7 @@ type copyMoveParams struct {
 	Destination string `json:"destination" yaml:"destination"`
 }
 
-func (f *fnFile) copy(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnFile) copy(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *copyMoveParams) (json.RawMessage, error) {
 		sourceFileStat, err := os.Stat(params.Source)
 		if err != nil {
@@ -152,7 +163,7 @@ func (f *fnFile) copy(j json.RawMessage) (json.RawMessage, error) {
 	})
 }
 
-func (f *fnFile) move(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnFile) move(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *copyMoveParams) (json.RawMessage, error) {
 		err := os.Rename(params.Source, params.Destination)
 		if err != nil {
@@ -162,7 +173,7 @@ func (f *fnFile) move(j json.RawMessage) (json.RawMessage, error) {
 	})
 }
 
-func (f *fnFile) read(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnFile) read(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *sourceFileParams) (json.RawMessage, error) {
 		file, err := os.ReadFile(params.Source)
 		if err != nil {
@@ -178,7 +189,7 @@ type writeFileParams struct {
 	Value       string `json:"value" yaml:"value"`
 }
 
-func (f *fnFile) write(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnFile) write(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *writeFileParams) (json.RawMessage, error) {
 		err := os.WriteFile(params.Destination, []byte(params.Value), 0644)
 		if err != nil {

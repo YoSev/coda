@@ -2,25 +2,36 @@ package fn
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"mime/multipart"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/go-resty/resty/v2"
 	"github.com/yosev/coda/internal/utils"
 )
 
+// defaultHttpTimeout applies when an HTTP function's "timeout" param is not set.
+const defaultHttpTimeout = 60 * time.Second
+
 type fnHttp struct {
 	*Fn
 	category FnCategory
+	// shared clients reuse connections; timeouts are set per request
+	resty  *resty.Client
+	client *http.Client
 }
 
 func (f *fnHttp) init(fn *Fn) {
 	f.Fn = fn
+	f.resty = resty.New()
+	f.client = &http.Client{}
 
 	fn.register("http.request", &FnEntry{
 		Handler:     f.httpReq,
@@ -32,6 +43,7 @@ func (f *fnHttp) init(fn *Fn) {
 			{Name: "method", Description: "The HTTP method to use", Enum: []string{"GET", "POST", "PUT", "PATCH", "DELETE"}, Mandatory: true},
 			{Name: "headers", Description: "The Headers to use", Type: "object", Mandatory: false},
 			{Name: "body", Description: "The Body to use", Type: "any", Mandatory: false},
+			{Name: "timeout", Description: "Timeout in milliseconds (default 60000)", Type: "integer", Mandatory: false},
 		},
 	})
 
@@ -44,7 +56,8 @@ func (f *fnHttp) init(fn *Fn) {
 			{Name: "url", Description: "The URL to query", Mandatory: true},
 			{Name: "method", Description: "HTTP method to use", Enum: []string{"POST", "PUT", "PATCH"}, Mandatory: true},
 			{Name: "headers", Description: "Custom headers", Type: "object", Mandatory: false},
-			{Name: "body", Description: "Fields and files for multipart", Type: "object", Mandatory: true},
+			{Name: "body", Description: "Fields and files for multipart: strings are fields, data URLs (data:…;base64,…) are files", Type: "object", Mandatory: true},
+			{Name: "timeout", Description: "Timeout in milliseconds (default 60000)", Type: "integer", Mandatory: false},
 		},
 	})
 }
@@ -54,65 +67,81 @@ type HttpReqParams struct {
 	Method  string            `json:"method" yaml:"method"`
 	Headers map[string]string `json:"headers" yaml:"headers"`
 	Body    any               `json:"body" yaml:"body"`
+	Timeout int               `json:"timeout" yaml:"timeout"`
 }
 
-func (f *fnHttp) httpReq(j json.RawMessage) (json.RawMessage, error) {
+// withHttpTimeout derives the request context from the operation's context
+// and the "timeout" param in milliseconds.
+func withHttpTimeout(ctx context.Context, ms int) (context.Context, context.CancelFunc, error) {
+	if ms < 0 {
+		return nil, nil, fmt.Errorf("timeout must not be negative")
+	}
+	timeout := defaultHttpTimeout
+	if ms > 0 {
+		timeout = time.Duration(ms) * time.Millisecond
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	return ctx, cancel, nil
+}
+
+// isJSONContentType accepts application/json, with or without parameters
+// such as charset, and structured types such as application/problem+json.
+func isJSONContentType(contentType string) bool {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return false
+	}
+	return mediaType == "application/json" || strings.HasSuffix(mediaType, "+json")
+}
+
+// httpResult builds the result of an HTTP function; JSON bodies are decoded.
+func httpResult(status int, header http.Header, body []byte) (json.RawMessage, error) {
+	result := map[string]any{
+		"status":  status,
+		"headers": header,
+		"body":    string(body),
+	}
+	if isJSONContentType(header.Get("Content-Type")) && json.Valid(body) {
+		result["body"] = json.RawMessage(body)
+	}
+	if status >= 400 {
+		return nil, fmt.Errorf("HTTP request failed with status %d: %s", status, string(body))
+	}
+	return utils.ReturnRaw(result), nil
+}
+
+func (f *fnHttp) userAgent() string {
+	return fmt.Sprintf("coda/%s", f.version)
+}
+
+func (f *fnHttp) httpReq(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *HttpReqParams) (json.RawMessage, error) {
-		client := resty.New()
-
-		request := client.R()
-		request.SetBody(params.Body)
-		request.SetHeaders(params.Headers)
-
-		var response *resty.Response
-		var err error
-
-		if _, ok := params.Headers["User-Agent"]; !ok {
-			request.SetHeader("User-Agent", fmt.Sprintf("coda/%s", f.Fn.version))
+		ctx, cancel, err := withHttpTimeout(ctx, params.Timeout)
+		if err != nil {
+			return nil, err
 		}
+		defer cancel()
 
-		switch strings.ToUpper(params.Method) {
-		case "GET":
-			response, err = request.Get(params.Url)
-		case "POST":
-			response, err = request.Post(params.Url)
-		case "PUT":
-			response, err = request.Put(params.Url)
-		case "PATCH":
-			response, err = request.Patch(params.Url)
-		case "DELETE":
-			response, err = request.Delete(params.Url)
-		case "HEAD":
-			response, err = request.Head(params.Url)
-		case "OPTIONS":
-			response, err = request.Options(params.Url)
+		method := strings.ToUpper(params.Method)
+		switch method {
+		case "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS":
 		default:
 			return nil, fmt.Errorf("unsupported HTTP method: %s", params.Method)
 		}
 
+		request := f.resty.R().SetContext(ctx).SetHeaders(params.Headers)
+		if params.Body != nil {
+			request.SetBody(params.Body)
+		}
+		if _, ok := params.Headers["User-Agent"]; !ok {
+			request.SetHeader("User-Agent", f.userAgent())
+		}
+
+		response, err := request.Execute(method, params.Url)
 		if err != nil {
 			return nil, fmt.Errorf("error making HTTP request: %w", err)
 		}
-
-		resp := map[string]any{
-			"status":  response.StatusCode(),
-			"headers": response.Header(),
-			"body":    string(response.Body()),
-		}
-
-		if response.Header().Get("Content-Type") == "application/json" {
-			var j json.RawMessage
-			if err := json.Unmarshal(response.Body(), &j); err != nil {
-				return nil, fmt.Errorf("error unmarshaling JSON response: %w", err)
-			}
-			resp["body"] = j
-		}
-
-		if response.StatusCode() >= 400 {
-			return nil, fmt.Errorf("HTTP request failed with status %d: %s", response.StatusCode(), string(response.Body()))
-		}
-
-		return utils.ReturnRaw(resp), nil
+		return httpResult(response.StatusCode(), response.Header(), response.Body())
 	})
 }
 
@@ -120,64 +149,62 @@ type MultipartParams struct {
 	Url     string            `json:"url" yaml:"url"`
 	Method  string            `json:"method" yaml:"method"`
 	Headers map[string]string `json:"headers" yaml:"headers"`
-	Body    map[string]any    `json:"body" yaml:"body"` // key = field name, value = string, []byte, or base64 string
+	Body    map[string]any    `json:"body" yaml:"body"` // key = field name, value = string or data URL (data:…;base64,…)
+	Timeout int               `json:"timeout" yaml:"timeout"`
 }
 
-func (f *fnHttp) httpMultipart(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnHttp) httpMultipart(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *MultipartParams) (json.RawMessage, error) {
+		ctx, cancel, err := withHttpTimeout(ctx, params.Timeout)
+		if err != nil {
+			return nil, err
+		}
+		defer cancel()
+
 		var bodyBuf bytes.Buffer
 		writer := multipart.NewWriter(&bodyBuf)
 
 		// Build multipart body
 		for key, val := range params.Body {
-			switch v := val.(type) {
-			case string:
-				if strings.HasPrefix(v, "data:") && strings.Contains(v, "base64,") {
-					// Base64 string, decode and write as file
-					parts := strings.SplitN(v, "base64,", 2)
-					b, err := base64.StdEncoding.DecodeString(parts[1])
-					if err != nil {
-						return nil, fmt.Errorf("failed to decode base64 for field %s: %w", key, err)
-					}
-					part, err := writer.CreateFormFile(key, key)
-					if err != nil {
-						return nil, err
-					}
-					part.Write(b)
-				} else {
-					writer.WriteField(key, v)
+			v, ok := val.(string)
+			if !ok {
+				return nil, fmt.Errorf("unsupported value type for field %s: expected a string or a data URL", key)
+			}
+			if strings.HasPrefix(v, "data:") && strings.Contains(v, "base64,") {
+				// Base64 data URL, decode and write as file
+				parts := strings.SplitN(v, "base64,", 2)
+				b, err := base64.StdEncoding.DecodeString(parts[1])
+				if err != nil {
+					return nil, fmt.Errorf("failed to decode base64 for field %s: %w", key, err)
 				}
-			case []byte:
 				part, err := writer.CreateFormFile(key, key)
 				if err != nil {
 					return nil, err
 				}
-				part.Write(v)
-			default:
-				return nil, fmt.Errorf("unsupported value type for field %s", key)
+				if _, err := part.Write(b); err != nil {
+					return nil, err
+				}
+			} else if err := writer.WriteField(key, v); err != nil {
+				return nil, err
 			}
 		}
-
-		writer.Close() // finalize boundary
-
-		// Prepare request
-		req, err := http.NewRequest(params.Method, params.Url, &bodyBuf)
-		if err != nil {
+		if err := writer.Close(); err != nil { // finalize boundary
 			return nil, err
 		}
 
+		req, err := http.NewRequestWithContext(ctx, strings.ToUpper(params.Method), params.Url, &bodyBuf)
+		if err != nil {
+			return nil, err
+		}
 		req.Header.Set("Content-Type", writer.FormDataContentType())
 		for k, v := range params.Headers {
 			req.Header.Set(k, v)
 		}
-
 		if _, ok := params.Headers["User-Agent"]; !ok {
-			req.Header.Set("User-Agent", fmt.Sprintf("coda/%s", f.Fn.version))
+			req.Header.Set("User-Agent", f.userAgent())
 		}
 
-		// Execute
-		client := &http.Client{}
-		resp, err := client.Do(req)
+		resp, err := f.client.Do(req)
 		if err != nil {
 			return nil, err
 		}
@@ -187,25 +214,6 @@ func (f *fnHttp) httpMultipart(j json.RawMessage) (json.RawMessage, error) {
 		if err != nil {
 			return nil, err
 		}
-
-		// Build response object
-		result := map[string]any{
-			"status":  resp.StatusCode,
-			"headers": resp.Header,
-			"body":    string(bodyBytes),
-		}
-
-		if strings.Contains(resp.Header.Get("Content-Type"), "application/json") {
-			var jsonBody json.RawMessage
-			if err := json.Unmarshal(bodyBytes, &jsonBody); err == nil {
-				result["body"] = jsonBody
-			}
-		}
-
-		if resp.StatusCode >= 400 {
-			return nil, fmt.Errorf("HTTP request failed with status %d: %s", resp.StatusCode, string(bodyBytes))
-		}
-
-		return utils.ReturnRaw(result), nil
+		return httpResult(resp.StatusCode, resp.Header, bodyBytes)
 	})
 }

@@ -1,6 +1,7 @@
 package fn
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"regexp"
@@ -188,7 +189,7 @@ type compareRegexParams struct {
 	Regex string `json:"regex" yaml:"regex"`
 }
 
-func (f *fnString) matchRegex(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnString) matchRegex(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *compareRegexParams) (json.RawMessage, error) {
 		matched, err := regexp.MatchString(params.Regex, params.Value)
 		if err != nil {
@@ -201,37 +202,37 @@ func (f *fnString) matchRegex(j json.RawMessage) (json.RawMessage, error) {
 	})
 }
 
-func (f *fnString) upperCase(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnString) upperCase(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *stringParams) (json.RawMessage, error) {
 		return utils.ReturnRaw(strings.ToUpper(params.Value)), nil
 	})
 }
 
-func (f *fnString) lowerCase(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnString) lowerCase(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *stringParams) (json.RawMessage, error) {
 		return utils.ReturnRaw(strings.ToLower(params.Value)), nil
 	})
 }
 
-func (f *fnString) camelCase(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnString) camelCase(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *stringParams) (json.RawMessage, error) {
 		return utils.ReturnRaw(strcase.ToCamel(params.Value)), nil
 	})
 }
 
-func (f *fnString) snakeCase(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnString) snakeCase(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *stringParams) (json.RawMessage, error) {
 		return utils.ReturnRaw(strcase.ToSnake(params.Value)), nil
 	})
 }
 
-func (f *fnString) kebabCase(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnString) kebabCase(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *stringParams) (json.RawMessage, error) {
 		return utils.ReturnRaw(strcase.ToKebab(params.Value)), nil
 	})
 }
 
-func (f *fnString) stringReverse(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnString) stringReverse(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *stringParams) (json.RawMessage, error) {
 		runes := []rune(params.Value)
 		for i, j := 0, len(runes)-1; i < j; i, j = i+1, j-1 {
@@ -246,7 +247,7 @@ type stringWithDelimiterParams struct {
 	Delimiter string `json:"delimiter" yaml:"delimiter"`
 }
 
-func (f *fnString) stringTrim(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnString) stringTrim(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *stringWithDelimiterParams) (json.RawMessage, error) {
 		delimiter := params.Delimiter
 		if params.Delimiter == "" {
@@ -256,7 +257,7 @@ func (f *fnString) stringTrim(j json.RawMessage) (json.RawMessage, error) {
 	})
 }
 
-func (f *fnString) stringSplit(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnString) stringSplit(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *stringWithDelimiterParams) (json.RawMessage, error) {
 		return utils.ReturnRaw(strings.Split(params.Value, params.Delimiter)), nil
 	})
@@ -267,35 +268,35 @@ type stringArrayWithDelimiterParams struct {
 	Delimiter string   `json:"delimiter" yaml:"delimiter"`
 }
 
-func (f *fnString) stringJoin(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnString) stringJoin(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *stringArrayWithDelimiterParams) (json.RawMessage, error) {
 		return utils.ReturnRaw(strings.Join(params.Value, params.Delimiter)), nil
 	})
 }
 
-func (f *fnString) stringResolve(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnString) stringResolve(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *anyParams) (json.RawMessage, error) {
 		return utils.ReturnRaw(params.Value), nil
 	})
 }
 
-func (f *fnString) string(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnString) string(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *stringParams) (json.RawMessage, error) {
 		return utils.ReturnRaw(params.Value), nil
 	})
 }
 
-func (f *fnString) jsonEncode(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnString) jsonEncode(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *anyParams) (json.RawMessage, error) {
 		out, err := json.Marshal(params.Value)
 		if err != nil {
 			return nil, err
 		}
-		return utils.ReturnRaw(out), nil
+		return utils.ReturnRaw(string(out)), nil
 	})
 }
 
-func (f *fnString) jsonDecode(j json.RawMessage) (json.RawMessage, error) {
+func (f *fnString) jsonDecode(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
 	return utils.HandleJSON(j, func(params *stringParams) (json.RawMessage, error) {
 		var out any
 		if err := json.Unmarshal([]byte(params.Value), &out); err != nil {

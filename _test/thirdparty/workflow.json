@@ -1,0 +1,74 @@
+{
+  "coda": {
+    "logs": true,
+    "stats": true
+  },
+  "store": {
+    "user": { "name": "Alice" }
+  },
+  "secrets": {
+    "apiToken": "super-secret-token"
+  },
+  "operations": {
+    "greet": {
+      "entrypoint": true,
+      "action": "thirdparty.call",
+      "params": {
+        "command": "python3",
+        "arguments": ["_test/thirdparty/catalog.py"],
+        "fn": "greet",
+        "args": { "name": "${store.user.name}" }
+      },
+      "store": "greeting",
+      "onSuccess": "storeKeys"
+    },
+    "storeKeys": {
+      "action": "thirdparty.call",
+      "params": {
+        "command": "bash",
+        "arguments": ["_test/thirdparty/catalog.sh"],
+        "fn": "storeKeys",
+        "sendStore": true
+      },
+      "store": "keysSeenByCatalog",
+      "onSuccess": "hasSecret"
+    },
+    "hasSecret": {
+      "action": "thirdparty.call",
+      "params": {
+        "command": "bash",
+        "arguments": ["_test/thirdparty/catalog.sh"],
+        "fn": "hasSecret",
+        "args": { "key": "apiToken" },
+        "sendSecrets": true
+      },
+      "store": "catalogGotSecret",
+      "onSuccess": "slow"
+    },
+    "slow": {
+      "action": "thirdparty.call",
+      "params": {
+        "command": "bash",
+        "arguments": ["_test/thirdparty/catalog.sh"],
+        "fn": "sleep",
+        "args": { "seconds": 5 },
+        "timeout": 500
+      },
+      "store": "slowResult",
+      "onFail": "recovered"
+    },
+    "recovered": {
+      "action": "thirdparty.call",
+      "params": {
+        "command": "bash",
+        "arguments": ["_test/thirdparty/catalog.sh"],
+        "fn": "echo",
+        "args": {
+          "status": "slow step timed out, took the onFail branch",
+          "greeting": "${store.greeting.greeting}"
+        }
+      },
+      "store": "summary"
+    }
+  }
+}
