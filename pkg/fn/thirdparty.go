@@ -76,10 +76,12 @@ func (f *fnThirdParty) call(ctx context.Context, env *FnEnv, j json.RawMessage) 
 		Arguments: params.Arguments,
 		Dir:       params.Workdir,
 		Timeout:   time.Duration(params.Timeout) * time.Millisecond,
+		// stderr is where the program logs, by the protocol
+		Log: NewLineWriter(ctx, LogInfo, ""),
 	}, req)
 	if err != nil {
 		// error messages contain the program's stderr: never let secrets leak into coda's logs
-		return nil, errors.New(redact(err.Error(), env.Secrets))
+		return nil, errors.New(Redact(err.Error(), env.Secrets))
 	}
 	return result, nil
 }
@@ -106,8 +108,9 @@ func nonNil(m map[string]json.RawMessage) map[string]json.RawMessage {
 // every message they happen to appear in.
 const minRedactLen = 4
 
-// redact replaces every secret value found in s with "***".
-func redact(s string, secrets map[string]json.RawMessage) string {
+// Redact replaces every secret value found in s with "***". Values shorter than 4
+// characters are left alone: they would mangle unrelated text.
+func Redact(s string, secrets map[string]json.RawMessage) string {
 	values := make([]string, 0, len(secrets))
 	for _, raw := range secrets {
 		var v string

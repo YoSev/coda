@@ -10,6 +10,7 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -94,6 +95,36 @@ func isJSONContentType(contentType string) bool {
 	return mediaType == "application/json" || strings.HasSuffix(mediaType, "+json")
 }
 
+// requestTarget is the URL of a request for the logs, without its query and fragment, which
+// often hold tokens.
+func requestTarget(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "(invalid url)"
+	}
+	u.User, u.RawQuery, u.Fragment = nil, "", ""
+	return u.String()
+}
+
+// logRequest logs a request that is about to be sent and returns a function logging its
+// response (or error).
+func logRequest(ctx context.Context, method, rawURL string) func(status int, size int, err error) {
+	target := requestTarget(rawURL)
+	Logf(ctx, LogDebug, "%s %s", method, target)
+	start := time.Now()
+	return func(status, size int, err error) {
+		took := time.Since(start).Round(time.Millisecond)
+		switch {
+		case err != nil:
+			Logf(ctx, LogWarn, "%s %s: no response after %s", method, target, took)
+		case status >= 400:
+			Logf(ctx, LogWarn, "%s %s: %d in %s, %d bytes", method, target, status, took, size)
+		default:
+			Logf(ctx, LogInfo, "%s %s: %d in %s, %d bytes", method, target, status, took, size)
+		}
+	}
+}
+
 // httpResult builds the result of an HTTP function; JSON bodies are decoded.
 func httpResult(status int, header http.Header, body []byte) (json.RawMessage, error) {
 	result := map[string]any{
@@ -137,10 +168,13 @@ func (f *fnHttp) httpReq(ctx context.Context, j json.RawMessage) (json.RawMessag
 			request.SetHeader("User-Agent", f.userAgent())
 		}
 
+		logResponse := logRequest(ctx, method, params.Url)
 		response, err := request.Execute(method, params.Url)
 		if err != nil {
+			logResponse(0, 0, err)
 			return nil, fmt.Errorf("error making HTTP request: %w", err)
 		}
+		logResponse(response.StatusCode(), len(response.Body()), nil)
 		return httpResult(response.StatusCode(), response.Header(), response.Body())
 	})
 }
@@ -204,16 +238,20 @@ func (f *fnHttp) httpMultipart(ctx context.Context, j json.RawMessage) (json.Raw
 			req.Header.Set("User-Agent", f.userAgent())
 		}
 
+		logResponse := logRequest(ctx, req.Method, params.Url)
 		resp, err := f.client.Do(req)
 		if err != nil {
+			logResponse(0, 0, err)
 			return nil, err
 		}
 		defer resp.Body.Close()
 
 		bodyBytes, err := io.ReadAll(resp.Body)
 		if err != nil {
+			logResponse(0, 0, err)
 			return nil, err
 		}
+		logResponse(resp.StatusCode, len(bodyBytes), nil)
 		return httpResult(resp.StatusCode, resp.Header, bodyBytes)
 	})
 }

@@ -38,6 +38,7 @@ type SchemaProperties struct {
 type SchemaCodaProperty struct {
 	Type                 string                        `json:"type"`
 	Minimum              *int                          `json:"minimum,omitempty"`
+	Enum                 []string                      `json:"enum,omitempty"`
 	Properties           map[string]SchemaCodaProperty `json:"properties,omitempty"`
 	Required             []string                      `json:"required,omitempty"`
 	AdditionalProperties bool                          `json:"additionalProperties"`

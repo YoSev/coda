@@ -10,7 +10,8 @@
         "logs": { "type": "boolean" },
         "stats": { "type": "boolean" },
         "extended": { "type": "boolean" },
-        "maxSteps": { "type": "integer", "minimum": 1 }
+        "maxSteps": { "type": "integer", "minimum": 1 },
+        "logLevel": { "type": "string", "enum": ["debug", "info", "warn", "error"] }
       },
       "additionalProperties": false,
       "required": []

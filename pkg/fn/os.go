@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"runtime"
@@ -75,9 +76,12 @@ func (f *fnOs) exec(ctx context.Context, j json.RawMessage) (json.RawMessage, er
 		var stdOutBuffer bytes.Buffer
 		var stdErrBuffer bytes.Buffer
 		cmd.Stdout = &stdOutBuffer
-		cmd.Stderr = &stdErrBuffer
+		stderrLog := NewLineWriter(ctx, LogDebug, "stderr: ")
+		cmd.Stderr = io.MultiWriter(&stdErrBuffer, stderrLog)
 
+		Logf(ctx, LogDebug, "running %s", strings.Join(append([]string{params.Command}, params.Arguments...), " "))
 		err := cmd.Run()
+		_ = stderrLog.Close()
 		stdout := strings.Trim(stdOutBuffer.String(), "\n")
 		stderr := strings.Trim(stdErrBuffer.String(), "\n")
 		if err != nil {
