@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os/exec"
 	"strings"
 	"time"
@@ -47,6 +48,9 @@ type Command struct {
 	Arguments []string
 	Dir       string        // working directory; empty = inherit
 	Timeout   time.Duration // 0 = DefaultTimeout
+	// Log, if set, also gets everything the program writes to stderr, as it writes it; it is
+	// closed when the program ended.
+	Log io.WriteCloser
 }
 
 // Call runs the program once, sends req and returns the "result" value.
@@ -81,6 +85,10 @@ func Call(ctx context.Context, c Command, req *Request) (json.RawMessage, error)
 	stderr := &cappedBuffer{max: maxStderrBytes}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
+	if c.Log != nil {
+		cmd.Stderr = io.MultiWriter(stderr, c.Log)
+		defer c.Log.Close()
+	}
 	cmd.WaitDelay = waitDelay
 	killProcessGroup(cmd) // also kill whatever the program started itself
 

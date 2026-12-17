@@ -71,7 +71,7 @@ func main() {
 
 ```json
 {
-  "coda":       { "logs": true, "stats": true, "extended": false, "maxSteps": 10000 },
+  "coda":       { "logs": true, "logLevel": "info", "stats": true, "extended": false, "maxSteps": 10000 },
   "store":      { "user": { "name": "Alice" } },
   "secrets":    { "apiToken": "…" },
   "operations": {
@@ -221,32 +221,42 @@ A backslash escapes the next character in filter arguments, so they can contain 
 
 | Setting | Adds |
 |---|---|
-| `logs` | A log entry for the run and for every executed operation. |
+| `logs` | A log entry for the run and for every executed operation, see [Log entries](#log-entries). |
 | `stats` | Counters and runtimes. |
 | `extended` | The `coda` settings and the `operations` themselves. |
+
+`logLevel` (`debug`, `info`, `warn` or `error`, default `info`) is the least important level of the log entries written. `debug` adds an entry when an operation starts and the details functions log, such as the requests they send.
 
 `Marshal()` answers in the format of the input: JSON for `FromJson`, YAML for `FromYaml`.
 
 ### Log entries
 
 ```json
-{"type": "info", "time": "2026-12-04T19:58:13.102136+01:00", "message": "found 5 operations"}
-{"type": "operation", "time": "…", "message": "operation 'greet' (thirdparty: greet) succeeded after 33.2ms",
- "operation": "greet", "action": "thirdparty.call", "name": "thirdparty: greet", "duration_ms": 33.201}
-{"type": "operation", "time": "…", "message": "operation 'slow' (thirdparty: sleep) failed after 502.4ms",
+{"type": "info", "level": "info", "time": "2026-12-04T19:58:13.102136+01:00", "message": "found 5 operations"}
+{"type": "start", "level": "debug", "time": "…", "message": "operation 'greet' (thirdparty: greet) started",
+ "operation": "greet", "action": "thirdparty.call", "name": "thirdparty: greet", "execution": 1}
+{"type": "function", "level": "info", "time": "…", "message": "looking up the greeting",
+ "operation": "greet", "action": "thirdparty.call", "name": "thirdparty: greet", "execution": 1}
+{"type": "operation", "level": "info", "time": "…", "message": "operation 'greet' (thirdparty: greet) succeeded after 33.2ms",
+ "operation": "greet", "action": "thirdparty.call", "name": "thirdparty: greet", "execution": 1, "duration_ms": 33.201}
+{"type": "operation", "level": "error", "time": "…", "message": "operation 'slow' #2 (thirdparty: sleep) failed after 502.4ms",
  "outcome": "failure", "error": "third-party bash (fn \"sleep\") timed out after 500ms: …",
- "operation": "slow", "action": "thirdparty.call", "name": "thirdparty: sleep", "duration_ms": 502.41}
+ "operation": "slow", "action": "thirdparty.call", "name": "thirdparty: sleep", "execution": 2, "duration_ms": 502.41}
 ```
 
 | Field | Description |
 |---|---|
-| `type` | `info` for messages about the run, `operation` for an executed operation. |
+| `type` | `info` for messages about the run (and retries), `start` when an operation starts (level `debug`), `function` for what its function logs while it executes, `operation` for its outcome. |
+| `level` | `debug`, `info`, `warn` (e.g. a retry) or `error` (a failed operation). |
 | `time`, `message` | When and what. |
 | `outcome`, `error` | Only on failure: `outcome` is `failure` and `error` says why. **No `outcome` means success.** |
-| `operation`, `action`, `name` | The operation's id, its function and a readable name. |
+| `operation`, `action`, `name` | The operation's id, its function and a readable name. Set on all entries of an operation. |
+| `execution` | Counts the executions of the operation in the run, from 1: in a loop, the entries of each pass have their own number, and messages name it from the second on (`'slow' #2`). |
 | `duration_ms` | Runtime of the operation. |
 | `async` | Set for async operations. |
 | `attempts` | Set when the operation was retried: the number of times its function was called. |
+
+Functions log what they do: `http.request` and `http.multipart` each request (`debug`; the URL without query) and its response (status, duration and size), `os.exec` the command and its stderr line by line (`debug`), `thirdparty.call` what the program writes to stderr (`info`), line by line as it writes it. At most 1000 lines of 4096 bytes are kept per call. The values of `secrets` are replaced with `***` in all entries.
 
 To get the entries while the workflow runs, e.g. to stream them to a server, register a function with `OnLog` before `Run`. It gets every entry as it is written, those written so far first: an operation's entry when the operation ends. Entries come in the order of the logs and one at a time, but from the goroutines of the run, and no other entry can be written meanwhile, so hand them over (e.g. to a channel) instead of sending them from the function:
 
@@ -391,7 +401,7 @@ A catalog must:
 
 1. Read the request from **stdin** until EOF. `store` and `secrets` are only present when the operation sends them.
 2. Write **exactly one JSON object** to **stdout**: `{"result": …}` on success or `{"error": "…"}` on failure. Nothing else may go to stdout.
-3. Write logs to **stderr**.
+3. Write logs to **stderr**: every line becomes a log entry of the operation as it is written (at most 1000 lines per call).
 4. Exit with code **0**. A non-zero exit code fails the operation, using stderr as the error message.
 
 The operation fails when the program cannot be started, runs past its timeout, exits non-zero, answers with `error`, writes invalid JSON or neither `result` nor `error`, or writes more than 16 MB. A failure follows `onFail` like any other.
@@ -489,6 +499,8 @@ err := coda.Register("crm.findCustomer", &fn.FnEntry{
 | `Category` | The category, used by `Blacklist`. |
 | `Parameters` | The accepted keys of `params`: `Name`, `Description`, `Mandatory`, `Type` and `Enum`. `Type` is a JSON schema type (`string`, `number`, `integer`, `boolean`, `array`, `object`), several of them separated by commas, or `any`; empty means `string`. Strings are always accepted too, so every parameter can take a variable. |
 | `LogName` | Optional: names a specific call in the logs, based on its params. |
+
+A function writes to the logs of the run with `fn.Log(ctx, fn.LogInfo, "…")` (or `fn.Logf`), attributed to its operation; `fn.NewLineWriter` turns the output of a program into entries line by line. Without a run (e.g. in tests) nothing is logged.
 
 `Register` returns an error for an empty or taken name, or when not exactly one of `Handler` and `EnvHandler` is set.
 

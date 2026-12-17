@@ -32,6 +32,10 @@ type CodaSettings struct {
 	// Maximum number of operations a run may execute (default 10000). Stops
 	// workflows that loop forever through their onSuccess / onFail links.
 	MaxSteps int `json:"maxSteps,omitempty" yaml:"maxSteps,omitempty"` // optional
+
+	// Least important level of the log entries written: debug, info (default), warn or
+	// error. debug adds an entry when an operation starts and the details functions log.
+	LogLevel LogLevel `json:"logLevel,omitempty" yaml:"logLevel,omitempty"` // optional
 }
 
 // DefaultMaxSteps applies when CodaSettings.MaxSteps is not set.
@@ -82,6 +86,7 @@ type Coda struct {
 	logMutex   sync.Mutex
 	emitMutex  sync.Mutex     // held while an entry is added and handed to onLog, to keep their order
 	onLog      func(LogEntry) // see OnLog
+	executions map[string]int // executions per operation so far, under logMutex
 	statsMutex sync.Mutex
 	async      sync.WaitGroup // async operations still running
 	blacklist  []fn.FnCategory
@@ -215,6 +220,7 @@ func new() *Coda {
 		Logs:       []LogEntry{},
 		Store:      make(map[string]json.RawMessage),
 		Operations: make(map[string]Operation),
+		executions: make(map[string]int),
 
 		Fn:        fns,
 		blacklist: []fn.FnCategory{},

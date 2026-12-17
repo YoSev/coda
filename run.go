@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/yosev/coda/pkg/fn"
@@ -87,14 +88,18 @@ func (c *Coda) executeOperation(ctx context.Context, uid string, op Operation) e
 
 	action, ok := fns.Get(op.Action)
 	if !ok {
+		action = nil
+	}
+	l := c.newOpLog(uid, op, action)
+	if !ok {
 		err := fmt.Errorf("unknown action: %s", op.Action)
-		c.finishOperation(uid, op, nil, start, 0, err)
+		c.finishOperation(l, start, 0, err)
 		return err
 	}
 	if c.isBlacklisted(action.Category) {
 		c.updateStats(func(s *CodaStats) { s.OperationsBlacklistedTotal++ })
 		err := fmt.Errorf("category of operation '%s' is disabled (%s)", op.Action, action.Category)
-		c.finishOperation(uid, op, action, start, 0, err)
+		c.finishOperation(l, start, 0, err)
 		return err
 	}
 
@@ -102,18 +107,20 @@ func (c *Coda) executeOperation(ctx context.Context, uid string, op Operation) e
 	if err != nil {
 		c.updateStats(func(s *CodaStats) { s.VariablesFailedTotal++ })
 		err = fmt.Errorf("failed to resolve variables: %v", err)
-		c.finishOperation(uid, op, action, start, 0, err)
+		c.finishOperation(l, start, 0, err)
 		return err
 	}
 	op.Params = p
+	l.op.Params = p // names the call after its resolved params
+	l.started()
 
 	execAndLog := func() error {
-		attempts, err := c.execAndStore(ctx, uid, action, op)
+		attempts, err := c.execAndStore(ctx, l, action, op)
 		c.updateStats(func(s *CodaStats) {
 			s.OperationsTotal++
 			s.OperationsRuntimeTotalMs += float64(time.Since(start).Milliseconds())
 		})
-		c.finishOperation(uid, op, action, start, attempts, err)
+		c.finishOperation(l, start, attempts, err)
 		return err
 	}
 
@@ -129,7 +136,7 @@ func (c *Coda) executeOperation(ctx context.Context, uid string, op Operation) e
 }
 
 // finishOperation counts and logs the outcome of an operation.
-func (c *Coda) finishOperation(uid string, op Operation, action *fn.FnEntry, start time.Time, attempts int, err error) {
+func (c *Coda) finishOperation(l *opLog, start time.Time, attempts int, err error) {
 	c.updateStats(func(s *CodaStats) {
 		if err != nil {
 			s.OperationsFailedTotal++
@@ -137,13 +144,13 @@ func (c *Coda) finishOperation(uid string, op Operation, action *fn.FnEntry, sta
 			s.OperationsSuccessfulTotal++
 		}
 	})
-	c.logOperation(uid, op, action, start, attempts, err)
+	l.finished(start, attempts, err)
 }
 
 // execAndStore calls the operation's function, retrying it as configured,
 // and stores its result. It returns the number of attempts made.
-func (c *Coda) execAndStore(ctx context.Context, uid string, action *fn.FnEntry, op Operation) (int, error) {
-	result, attempts, err := c.callWithRetry(ctx, uid, action, op)
+func (c *Coda) execAndStore(ctx context.Context, l *opLog, action *fn.FnEntry, op Operation) (int, error) {
+	result, attempts, err := c.callWithRetry(ctx, l, action, op)
 	if err != nil {
 		return attempts, err
 	}
@@ -167,7 +174,7 @@ func (c *Coda) execAndStore(ctx context.Context, uid string, action *fn.FnEntry,
 
 // callWithRetry calls the function up to 1 + op.Retry.Max times, until it
 // succeeds or the run is canceled.
-func (c *Coda) callWithRetry(ctx context.Context, uid string, action *fn.FnEntry, op Operation) (json.RawMessage, int, error) {
+func (c *Coda) callWithRetry(ctx context.Context, l *opLog, action *fn.FnEntry, op Operation) (json.RawMessage, int, error) {
 	retries, delay, backoff := 0, time.Duration(0), 1.0
 	if op.Retry != nil {
 		retries = max(op.Retry.Max, 0)
@@ -178,13 +185,13 @@ func (c *Coda) callWithRetry(ctx context.Context, uid string, action *fn.FnEntry
 	}
 
 	for attempt := 1; ; attempt++ {
-		result, err := c.callWithTimeout(ctx, action, op)
+		result, err := c.callWithTimeout(ctx, l, action, op)
 		if err == nil || attempt > retries || ctx.Err() != nil {
 			return result, attempt, err
 		}
 
 		c.updateStats(func(s *CodaStats) { s.OperationsRetriedTotal++ })
-		c.debug(fmt.Sprintf("operation '%s' failed (attempt %d of %d), retrying in %s: %v", uid, attempt, retries+1, delay, err))
+		l.retrying(attempt, retries+1, delay, err)
 		if waitErr := sleepContext(ctx, delay); waitErr != nil {
 			return nil, attempt, fmt.Errorf("%w (retry canceled: %v)", err, waitErr)
 		}
@@ -194,8 +201,11 @@ func (c *Coda) callWithRetry(ctx context.Context, uid string, action *fn.FnEntry
 
 // callWithTimeout runs one attempt of the function. It returns as soon as
 // the run is canceled or the operation's timeout expires, even if the
-// function ignores its context; its eventual result is then discarded.
-func (c *Coda) callWithTimeout(ctx context.Context, action *fn.FnEntry, op Operation) (json.RawMessage, error) {
+// function ignores its context; its eventual result and logs are then discarded.
+func (c *Coda) callWithTimeout(ctx context.Context, l *opLog, action *fn.FnEntry, op Operation) (json.RawMessage, error) {
+	var closed atomic.Bool
+	defer closed.Store(true)
+	ctx = fn.WithLogger(ctx, l.logger(&closed))
 	if op.Timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(op.Timeout)*time.Millisecond)
