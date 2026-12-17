@@ -39,9 +39,37 @@ type LogEntry struct {
 }
 
 func (c *Coda) addLog(entry LogEntry) {
+	c.emitMutex.Lock()
+	defer c.emitMutex.Unlock()
 	c.logMutex.Lock()
-	defer c.logMutex.Unlock()
 	c.Logs = append(c.Logs, entry)
+	f := c.onLog
+	c.logMutex.Unlock()
+	if f != nil {
+		f(entry)
+	}
+}
+
+// OnLog calls f with every log entry as it is added to Logs, e.g. to stream the logs of a
+// run while it executes. f first gets the entries added so far (loading a workflow adds
+// one), so it sees all of them no matter when it is set; nil stops the calls.
+//
+// f is called in the order of Logs and never concurrently, but from the goroutines of the
+// run, async operations included, and while it runs, no other entry can be added: hand the
+// entry over (e.g. to a buffer or channel) instead of doing slow work such as network calls.
+// f may call ToDto or Marshal.
+func (c *Coda) OnLog(f func(LogEntry)) {
+	c.emitMutex.Lock()
+	defer c.emitMutex.Unlock()
+	c.logMutex.Lock()
+	c.onLog = f
+	existing := append([]LogEntry(nil), c.Logs...)
+	c.logMutex.Unlock()
+	if f != nil {
+		for _, entry := range existing {
+			f(entry)
+		}
+	}
 }
 
 // debug logs a general message about the run.

@@ -248,6 +248,14 @@ A backslash escapes the next character in filter arguments, so they can contain 
 | `async` | Set for async operations. |
 | `attempts` | Set when the operation was retried: the number of times its function was called. |
 
+To get the entries while the workflow runs, e.g. to stream them to a server, register a function with `OnLog` before `Run`. It gets every entry as it is written, those written so far first: an operation's entry when the operation ends. Entries come in the order of the logs and one at a time, but from the goroutines of the run, and no other entry can be written meanwhile, so hand them over (e.g. to a channel) instead of sending them from the function:
+
+```go
+c, _ := coda.New().FromJson(workflow)
+entries := make(chan coda.LogEntry, 1000)
+c.OnLog(func(e coda.LogEntry) { entries <- e })
+```
+
 ### Stats
 
 `coda_runtime_total_ms`, `operations_runtime_total_ms`, `operations_total`, `operations_successful_total`, `operations_failed_total`, `operations_blacklisted_total`, `operations_retried_total`, `variables_total`, `variables_successful_total`, `variables_failed_total`.
@@ -435,6 +443,7 @@ invalid JSON: operations.a.params.operator: … must be one of the following: "e
 | `(*Coda).FromJson(string)` / `FromYaml(string)` | Load and validate a workflow. |
 | `(*Coda).Run()` | Execute the workflow. Returns an error if an operation failed without `onFail`. Returns once async operations have finished too. |
 | `(*Coda).RunContext(ctx)` | `Run` with a context: canceling it stops the run. |
+| `(*Coda).OnLog(func(LogEntry))` | Get every log entry as it is written, e.g. to stream the logs of a running workflow, see [Log entries](#log-entries). |
 | `(*Coda).Marshal()` | The result: store, plus logs and stats if enabled. |
 | `(*Coda).ToDto()` | The same result as a Go value. |
 | `(*Coda).Blacklist(fn.FnCategory)` | Disable a category of functions for this run, e.g. `fn.FnCategoryOS`. Operations of that category fail. |

@@ -80,6 +80,8 @@ type Coda struct {
 	source     source
 	mutex      sync.RWMutex
 	logMutex   sync.Mutex
+	emitMutex  sync.Mutex     // held while an entry is added and handed to onLog, to keep their order
+	onLog      func(LogEntry) // see OnLog
 	statsMutex sync.Mutex
 	async      sync.WaitGroup // async operations still running
 	blacklist  []fn.FnCategory
