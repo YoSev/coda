@@ -226,3 +226,28 @@ func TestHttpMultipartFailsOnErrorStatus(t *testing.T) {
 		t.Errorf("expected a 403 error, got %v", err)
 	}
 }
+
+func TestHttpInsecureAcceptsSelfSignedCertificates(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "ok")
+	}))
+	defer server.Close()
+
+	cases := map[string]map[string]any{
+		"http.request":   {"url": server.URL, "method": "GET"},
+		"http.multipart": {"url": server.URL, "method": "POST", "body": map[string]string{"a": "b"}},
+	}
+	for name, params := range cases {
+		if _, err := call(t, context.Background(), name, params); err == nil {
+			t.Errorf("%s: expected a certificate error without insecure", name)
+		}
+		params["insecure"] = true
+		raw, err := call(t, context.Background(), name, params)
+		if err != nil {
+			t.Fatalf("%s: insecure request failed: %v", name, err)
+		}
+		if r := decodeHttpResponse(t, raw); r.Status != 200 || string(r.Body) != `"ok"` {
+			t.Errorf("%s: unexpected response %+v", name, r)
+		}
+	}
+}

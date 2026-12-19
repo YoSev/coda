@@ -3,6 +3,7 @@ package fn
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -24,15 +25,22 @@ const defaultHttpTimeout = 60 * time.Second
 type fnHttp struct {
 	*Fn
 	category FnCategory
-	// shared clients reuse connections; timeouts are set per request
-	resty  *resty.Client
-	client *http.Client
+	// shared clients reuse connections; timeouts are set per request. The insecure
+	// variants skip TLS certificate verification and serve requests with "insecure" set.
+	resty          *resty.Client
+	insecureResty  *resty.Client
+	client         *http.Client
+	insecureClient *http.Client
 }
 
 func (f *fnHttp) init(fn *Fn) {
 	f.Fn = fn
 	f.resty = resty.New()
+	f.insecureResty = resty.New().SetTLSClientConfig(insecureTLSConfig())
 	f.client = &http.Client{}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = insecureTLSConfig()
+	f.insecureClient = &http.Client{Transport: transport}
 
 	fn.register("http.request", &FnEntry{
 		Handler:     f.httpReq,
@@ -45,6 +53,7 @@ func (f *fnHttp) init(fn *Fn) {
 			{Name: "headers", Description: "The Headers to use", Type: "object", Mandatory: false},
 			{Name: "body", Description: "The Body to use", Type: "any", Mandatory: false},
 			{Name: "timeout", Description: "Timeout in milliseconds (default 60000)", Type: "integer", Mandatory: false},
+			{Name: "insecure", Description: "Accept invalid TLS certificates (self-signed, expired, wrong host)", Type: "boolean", Mandatory: false},
 		},
 	})
 
@@ -59,16 +68,23 @@ func (f *fnHttp) init(fn *Fn) {
 			{Name: "headers", Description: "Custom headers", Type: "object", Mandatory: false},
 			{Name: "body", Description: "Fields and files for multipart: strings are fields, data URLs (data:…;base64,…) are files", Type: "object", Mandatory: true},
 			{Name: "timeout", Description: "Timeout in milliseconds (default 60000)", Type: "integer", Mandatory: false},
+			{Name: "insecure", Description: "Accept invalid TLS certificates (self-signed, expired, wrong host)", Type: "boolean", Mandatory: false},
 		},
 	})
 }
 
 type HttpReqParams struct {
-	Url     string            `json:"url" yaml:"url"`
-	Method  string            `json:"method" yaml:"method"`
-	Headers map[string]string `json:"headers" yaml:"headers"`
-	Body    any               `json:"body" yaml:"body"`
-	Timeout int               `json:"timeout" yaml:"timeout"`
+	Url      string            `json:"url" yaml:"url"`
+	Method   string            `json:"method" yaml:"method"`
+	Headers  map[string]string `json:"headers" yaml:"headers"`
+	Body     any               `json:"body" yaml:"body"`
+	Timeout  int               `json:"timeout" yaml:"timeout"`
+	Insecure bool              `json:"insecure" yaml:"insecure"`
+}
+
+// insecureTLSConfig skips certificate verification, for the "insecure" param.
+func insecureTLSConfig() *tls.Config {
+	return &tls.Config{InsecureSkipVerify: true} //nolint:gosec // opt-in per request
 }
 
 // withHttpTimeout derives the request context from the operation's context
@@ -160,7 +176,11 @@ func (f *fnHttp) httpReq(ctx context.Context, j json.RawMessage) (json.RawMessag
 			return nil, fmt.Errorf("unsupported HTTP method: %s", params.Method)
 		}
 
-		request := f.resty.R().SetContext(ctx).SetHeaders(params.Headers)
+		client := f.resty
+		if params.Insecure {
+			client = f.insecureResty
+		}
+		request := client.R().SetContext(ctx).SetHeaders(params.Headers)
 		if params.Body != nil {
 			request.SetBody(params.Body)
 		}
@@ -180,11 +200,12 @@ func (f *fnHttp) httpReq(ctx context.Context, j json.RawMessage) (json.RawMessag
 }
 
 type MultipartParams struct {
-	Url     string            `json:"url" yaml:"url"`
-	Method  string            `json:"method" yaml:"method"`
-	Headers map[string]string `json:"headers" yaml:"headers"`
-	Body    map[string]any    `json:"body" yaml:"body"` // key = field name, value = string or data URL (data:…;base64,…)
-	Timeout int               `json:"timeout" yaml:"timeout"`
+	Url      string            `json:"url" yaml:"url"`
+	Method   string            `json:"method" yaml:"method"`
+	Headers  map[string]string `json:"headers" yaml:"headers"`
+	Body     map[string]any    `json:"body" yaml:"body"` // key = field name, value = string or data URL (data:…;base64,…)
+	Timeout  int               `json:"timeout" yaml:"timeout"`
+	Insecure bool              `json:"insecure" yaml:"insecure"`
 }
 
 func (f *fnHttp) httpMultipart(ctx context.Context, j json.RawMessage) (json.RawMessage, error) {
@@ -239,7 +260,11 @@ func (f *fnHttp) httpMultipart(ctx context.Context, j json.RawMessage) (json.Raw
 		}
 
 		logResponse := logRequest(ctx, req.Method, params.Url)
-		resp, err := f.client.Do(req)
+		client := f.client
+		if params.Insecure {
+			client = f.insecureClient
+		}
+		resp, err := client.Do(req)
 		if err != nil {
 			logResponse(0, 0, err)
 			return nil, err
