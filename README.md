@@ -293,8 +293,8 @@ c.OnLog(func(e coda.LogEntry) { entries <- e })
 
 | Action | Description | Parameters |
 |---|---|---|
-| `http.request` | HTTP request | `url`*, `method`* (`GET` `POST` `PUT` `PATCH` `DELETE`), `headers` (object), `body` (any), `timeout` (integer, ms, default `60000`) |
-| `http.multipart` | multipart/form-data request; string values are fields, data URLs (`data:…;base64,…`) are files | `url`*, `method`* (`POST` `PUT` `PATCH`), `headers` (object), `body`* (object), `timeout` (integer, ms, default `60000`) |
+| `http.request` | HTTP request | `url`*, `method`* (`GET` `POST` `PUT` `PATCH` `DELETE`), `headers` (object), `body` (any), `timeout` (integer, ms, default `60000`), `insecure` (boolean, accept invalid TLS certificates) |
+| `http.multipart` | multipart/form-data request; string values are fields, data URLs (`data:…;base64,…`) are files | `url`*, `method`* (`POST` `PUT` `PATCH`), `headers` (object), `body`* (object), `timeout` (integer, ms, default `60000`), `insecure` (boolean, accept invalid TLS certificates) |
 
 Both return `status`, `headers` and `body`. Bodies with a JSON content type (`application/json`, with or without a charset, or `…+json`) are decoded. A status of 400 or higher fails the operation.
 
