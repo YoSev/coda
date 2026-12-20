@@ -251,3 +251,50 @@ func TestHttpInsecureAcceptsSelfSignedCertificates(t *testing.T) {
 		}
 	}
 }
+
+func TestHttpRequestReturnsBinaryBodyAsDataURL(t *testing.T) {
+	img := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0xFF, 0xD9}
+	cases := map[string]string{
+		"image/jpeg":      "data:image/jpeg;base64,",
+		"image/jpeg; q=1": "data:image/jpeg;base64,",
+		"":                "data:application/octet-stream;base64,",
+		"text/plain":      "data:text/plain;base64,",
+	}
+	for contentType, prefix := range cases {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header()["Content-Type"] = []string{contentType}
+			w.Write(img)
+		}))
+		raw, err := call(t, context.Background(), "http.request", map[string]any{"url": server.URL, "method": "GET"})
+		server.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body string
+		json.Unmarshal(decodeHttpResponse(t, raw).Body, &body)
+		if !strings.HasPrefix(body, prefix) {
+			t.Fatalf("%q: body = %.40s, want prefix %s", contentType, body, prefix)
+		}
+		got, err := decodeImageString(body)
+		if err != nil || string(got) != string(img) {
+			t.Errorf("%q: bytes not preserved: % x", contentType, got)
+		}
+	}
+}
+
+func TestHttpRequestKeepsTextBodyAsString(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Write([]byte("<p>héllo</p>"))
+	}))
+	defer server.Close()
+	raw, err := call(t, context.Background(), "http.request", map[string]any{"url": server.URL, "method": "GET"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body string
+	json.Unmarshal(decodeHttpResponse(t, raw).Body, &body)
+	if body != "<p>héllo</p>" {
+		t.Errorf("body = %q", body)
+	}
+}

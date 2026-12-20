@@ -8,11 +8,13 @@ require (
 	github.com/aws/aws-sdk-go-v2/credentials v1.21.7
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.117.1
 	github.com/containrrr/shoutrrr v0.8.0
+	github.com/disintegration/imaging v1.6.2
 	github.com/go-resty/resty/v2 v2.16.5
 	github.com/iancoleman/strcase v0.3.0
 	github.com/tidwall/gjson v1.18.0
 	github.com/tmc/langchaingo v0.1.13
 	github.com/xeipuuv/gojsonschema v1.2.0
+	golang.org/x/image v0.33.0
 	sigs.k8s.io/yaml v1.4.0
 )
 

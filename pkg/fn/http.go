@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-resty/resty/v2"
 	"github.com/yosev/coda/internal/utils"
@@ -141,20 +142,40 @@ func logRequest(ctx context.Context, method, rawURL string) func(status int, siz
 	}
 }
 
-// httpResult builds the result of an HTTP function; JSON bodies are decoded.
+// httpResult builds the result of an HTTP function. JSON bodies are decoded,
+// text bodies are returned as strings and binary bodies (not valid UTF-8,
+// e.g. images) as data URLs, since a JSON string would corrupt their bytes.
 func httpResult(status int, header http.Header, body []byte) (json.RawMessage, error) {
+	contentType := header.Get("Content-Type")
+	binary := !utf8.Valid(body)
 	result := map[string]any{
 		"status":  status,
 		"headers": header,
 		"body":    string(body),
 	}
-	if isJSONContentType(header.Get("Content-Type")) && json.Valid(body) {
+	switch {
+	case binary:
+		result["body"] = dataURL(contentType, body)
+	case isJSONContentType(contentType) && json.Valid(body):
 		result["body"] = json.RawMessage(body)
 	}
 	if status >= 400 {
+		if binary {
+			return nil, fmt.Errorf("HTTP request failed with status %d: %d bytes of binary data", status, len(body))
+		}
 		return nil, fmt.Errorf("HTTP request failed with status %d: %s", status, string(body))
 	}
 	return utils.ReturnRaw(result), nil
+}
+
+// dataURL encodes data as a data URL of the media type of contentType,
+// without its parameters, or application/octet-stream if it has none.
+func dataURL(contentType string, data []byte) string {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil || mediaType == "" {
+		mediaType = "application/octet-stream"
+	}
+	return "data:" + mediaType + ";base64," + base64.StdEncoding.EncodeToString(data)
 }
 
 func (f *fnHttp) userAgent() string {
