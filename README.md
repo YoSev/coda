@@ -3,7 +3,7 @@
 A lightweight, embeddable workflow engine for Go. Workflows are plain JSON (or YAML) documents: a set of operations linked by `onSuccess` / `onFail`, sharing data through a store. Coda knows nothing about where a workflow comes from, so it fits behind any workflow builder, API or CLI.
 
 - **Small footprint:** a library, no server, no database.
-- **Batteries included:** file, HTTP, S3, hashing, string, math, time, OS, messaging and AI functions.
+- **Batteries included:** file, image, HTTP, S3, hashing, string, math, time, OS, messaging and AI functions.
 - **Extensible without redeploying:** call functions of external programs in any language through the [third-party protocol](#third-party-functions).
 - **Validated input:** every workflow is checked against a generated JSON schema before it runs.
 
@@ -289,6 +289,28 @@ c.OnLog(func(e coda.LogEntry) { entries <- e })
 | `s3.upload` | Upload a file or folder to an S3-compatible bucket | `endpoint`*, `bucket`*, `region`*, `key_id`*, `key_secret`*, `local_path`*, `remote_path`, `remote_prefix`, `invisible_files` (boolean) |
 | `s3.download` | Download a file or folder from S3 | `endpoint`*, `bucket`*, `region`*, `key_id`*, `key_secret`*, `local_path`*, `remote_path` |
 
+### Image
+
+| Action | Description | Parameters |
+|---|---|---|
+| `image.resize` | Resize an image | `source` or `value`, `width` (integer), `height` (integer), `mode` (`fit` `fill` `stretch`), `filter` (`lanczos` `catmullrom` `linear` `box` `nearest`), `destination`, `format` (`jpeg` `png` `gif` `tiff` `bmp`), `quality` (integer) |
+
+The input is read from a file (`source`) or a string (`value`): a data URL (`data:image/png;base64,…`) or plain base64. JPEG, PNG, GIF, TIFF, BMP and WebP can be read; JPEGs are rotated according to their EXIF orientation. Images over 100 megapixels are rejected.
+
+Give `width`, `height` or both. With only one, the other follows the aspect ratio. With both, `mode` decides: `fit` (default) scales to fit inside the box keeping the aspect ratio, `fill` covers the box and crops the overflow from the center, `stretch` ignores the aspect ratio.
+
+The result is written to `destination` if set, otherwise returned as a data URL, which `http.multipart` and `ai.openai` accept directly. The output `format` defaults to the destination's extension, else the input's format; `quality` (1–100, default `90`) applies to JPEG. Returns `width`, `height`, `format` and either `path` (absolute) or `data`:
+
+```json
+"thumbnail": {
+  "action": "image.resize",
+  "params": { "source": "photo.jpg", "width": 256, "height": 256, "mode": "fill", "format": "png" },
+  "store": "thumb"
+}
+```
+
+`${store.thumb.data}` is then the PNG as a data URL.
+
 ### HTTP
 
 | Action | Description | Parameters |
@@ -459,7 +481,7 @@ invalid JSON: operations.a.params.operator: … must be one of the following: "e
 | `(*Coda).Blacklist(fn.FnCategory)` | Disable a category of functions for this run, e.g. `fn.FnCategoryOS`. Operations of that category fail. |
 | `(*Coda).Schema()` | The JSON schema for workflows. |
 
-Categories: `File`, `String`, `Time`, `I/O`, `Messaging`, `OS`, `HTTP`, `Hash`, `Math`, `AI`, `Utils`, `Third Party`.
+Categories: `File`, `Image`, `String`, `Time`, `I/O`, `Messaging`, `OS`, `HTTP`, `Hash`, `Math`, `AI`, `Utils`, `Third Party`.
 
 ### Custom functions
 

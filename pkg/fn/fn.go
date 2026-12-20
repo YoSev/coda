@@ -71,6 +71,7 @@ type FnCategory string
 
 const (
 	FnCategoryFile       FnCategory = "File"
+	FnCategoryImage      FnCategory = "Image"
 	FnCategoryString     FnCategory = "String"
 	FnCategoryTime       FnCategory = "Time"
 	FnCategoryIO         FnCategory = "I/O"
@@ -148,6 +149,7 @@ func New(version string) *Fn {
 		&fnAi{category: FnCategoryAI},
 		&fnFile{category: FnCategoryFile},
 		&fnS3{category: FnCategoryFile},
+		&fnImage{category: FnCategoryImage},
 		&fnHash{category: FnCategoryHash},
 		&fnIo{category: FnCategoryIO},
 		&fnMath{category: FnCategoryMath},
