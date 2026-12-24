@@ -108,18 +108,14 @@ func nonNil(m map[string]json.RawMessage) map[string]json.RawMessage {
 // every message they happen to appear in.
 const minRedactLen = 4
 
-// Redact replaces every secret value found in s with "***". Values shorter than 4
-// characters are left alone: they would mangle unrelated text.
+// Redact replaces every secret value found in s with "***": strings, the JSON text of
+// numbers and booleans, and of objects and arrays both their JSON text and every value in
+// them, at any depth (e.g. secrets.session.cookie). Values shorter than 4 characters are
+// left alone: they would mangle unrelated text.
 func Redact(s string, secrets map[string]json.RawMessage) string {
 	values := make([]string, 0, len(secrets))
 	for _, raw := range secrets {
-		var v string
-		if json.Unmarshal(raw, &v) != nil {
-			v = string(raw) // non-string secret: redact its JSON text
-		}
-		if len(v) >= minRedactLen {
-			values = append(values, v)
-		}
+		values = appendSecretValues(values, raw)
 	}
 	// longest first, so a secret containing another one is replaced as a whole
 	sort.Slice(values, func(i, k int) bool { return len(values[i]) > len(values[k]) })
@@ -127,4 +123,48 @@ func Redact(s string, secrets map[string]json.RawMessage) string {
 		s = strings.ReplaceAll(s, v, "***")
 	}
 	return s
+}
+
+// appendSecretValues appends the texts of a secret value to redact, see Redact.
+func appendSecretValues(values []string, raw json.RawMessage) []string {
+	var v any
+	if json.Unmarshal(raw, &v) != nil {
+		if text := strings.TrimSpace(string(raw)); len(text) >= minRedactLen {
+			values = append(values, text)
+		}
+		return values
+	}
+	return appendRedactable(values, v)
+}
+
+func appendRedactable(values []string, v any) []string {
+	add := func(text string) {
+		if len(text) >= minRedactLen {
+			values = append(values, text)
+		}
+	}
+	switch t := v.(type) {
+	case nil:
+	case string:
+		add(t)
+	case map[string]any:
+		if b, err := json.Marshal(t); err == nil {
+			add(string(b))
+		}
+		for _, item := range t {
+			values = appendRedactable(values, item)
+		}
+	case []any:
+		if b, err := json.Marshal(t); err == nil {
+			add(string(b))
+		}
+		for _, item := range t {
+			values = appendRedactable(values, item)
+		}
+	default: // numbers and booleans
+		if b, err := json.Marshal(t); err == nil {
+			add(string(b))
+		}
+	}
+	return values
 }

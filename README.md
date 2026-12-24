@@ -94,6 +94,7 @@ func main() {
 | `action` | string | **Required.** The function to run, e.g. `http.request`. See [Functions](#functions). |
 | `params` | object | Parameters of the function. Values may contain [variables](#variables). |
 | `store` | string | Where to put the result in the store. Dots create nested paths: `"user.address"`. |
+| `secret` | string | Where to put the result in the secrets, like `store`: readable as `${secrets.<path>}`, never part of the output, masked in the logs. Both may be given. |
 | `entrypoint` | boolean | Marks the first operation. Exactly one operation must have it. |
 | `onSuccess` | string | Id of the operation to run next when this one succeeds. |
 | `onFail` | string | Id of the operation to run next when this one fails. |
@@ -214,6 +215,8 @@ A backslash escapes the next character in filter arguments, so they can contain 
 - `store` paths with dots write into nested objects: `"store": "user.address"` sets `store.user.address`.
 - Later operations read results with `${store.<key>}`.
 - `secrets` are read the same way (`${secrets.<key>}`) but never appear in the output.
+- An operation's `secret` field writes its result into the secrets instead, e.g. a token or cookie from a login request: `"secret": "login.cookie"`. Values of any kind are masked in the logs, also inside objects and arrays.
+- To keep secrets beyond the run, use the [secret functions](#secrets).
 
 ## Output: logs and stats
 
@@ -367,6 +370,29 @@ Both return `status`, `headers` and `body`. Bodies with a JSON content type (`ap
 | `os.name` / `os.arch` | Operating system / architecture | — |
 | `io.stdout` / `io.stderr` | Write a string | `value`* |
 
+### Secrets
+
+Values kept beyond the run, e.g. a session cookie that one run logs in for and later runs reuse, also runs of other workflows. Where they are kept is up to the program running the workflow: it provides a `fn.SecretStore` with `SetSecretStore` (see [Go API](#go-api)); without one these functions fail. Values are any JSON but null: strings, numbers, booleans, objects and arrays.
+
+| Action | Description | Parameters |
+|---|---|---|
+| `secret.set` | Keep a value under a key, replacing the value it had | `key`*, `value`* (any), `ttl` (integer, seconds until it expires; default: as the store decides) |
+| `secret.get` | Load a value. Fails if there is none (or it expired), unless `default` is given | `key`*, `default` (any) |
+| `secret.delete` | Remove a value; returns whether it existed | `key`* |
+
+Load values with the operation's `secret` field, not `store`: so they stay out of the output and are masked in the logs.
+
+```json
+{
+  "operations": {
+    "load":  { "entrypoint": true, "action": "secret.get", "params": { "key": "session" }, "secret": "session", "onSuccess": "call", "onFail": "login" },
+    "login": { "action": "http.request", "params": { "url": "https://api.example/login", "method": "POST" }, "secret": "login", "onSuccess": "save" },
+    "save":  { "action": "secret.set", "params": { "key": "session", "value": { "cookie": "${secrets.login.headers.Set-Cookie.0}" }, "ttl": 3600 }, "onSuccess": "load" },
+    "call":  { "action": "http.request", "params": { "url": "https://api.example/data", "headers": { "Cookie": "${secrets.session.cookie}" } }, "store": "data" }
+  }
+}
+```
+
 ### Messaging, AI, utils, third party
 
 | Action | Description | Parameters |
@@ -478,10 +504,11 @@ invalid JSON: operations.a.params.operator: … must be one of the following: "e
 | `(*Coda).OnLog(func(LogEntry))` | Get every log entry as it is written, e.g. to stream the logs of a running workflow, see [Log entries](#log-entries). |
 | `(*Coda).Marshal()` | The result: store, plus logs and stats if enabled. |
 | `(*Coda).ToDto()` | The same result as a Go value. |
+| `(*Coda).SetSecretStore(fn.SecretStore)` | Where the [secret functions](#secrets) keep their values: implement `Get`, `Set` (with a ttl, 0 for the store's default) and `Delete`, e.g. backed by a server. `fn.NewMemorySecretStore()` keeps them in memory. |
 | `(*Coda).Blacklist(fn.FnCategory)` | Disable a category of functions for this run, e.g. `fn.FnCategoryOS`. Operations of that category fail. |
 | `(*Coda).Schema()` | The JSON schema for workflows. |
 
-Categories: `File`, `Image`, `String`, `Time`, `I/O`, `Messaging`, `OS`, `HTTP`, `Hash`, `Math`, `AI`, `Utils`, `Third Party`.
+Categories: `File`, `Image`, `String`, `Time`, `I/O`, `Messaging`, `OS`, `HTTP`, `Hash`, `Math`, `AI`, `Utils`, `Secrets`, `Third Party`.
 
 ### Custom functions
 

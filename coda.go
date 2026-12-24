@@ -57,11 +57,14 @@ type Operation struct {
 	Action     string          `json:"action" yaml:"action"`                             // mandatory
 	Params     json.RawMessage `json:"params,omitempty" yaml:"params,omitempty"`         // optional
 	Store      string          `json:"store,omitempty" yaml:"store,omitempty"`           // optional
-	OnSuccess  string          `json:"onSuccess,omitempty" yaml:"onSuccess,omitempty"`   // optional
-	OnFail     string          `json:"onFail,omitempty" yaml:"onFail,omitempty"`         // optional
-	Async      bool            `json:"async,omitempty" yaml:"async,omitempty"`           // optional
-	Timeout    int             `json:"timeout,omitempty" yaml:"timeout,omitempty"`       // optional, milliseconds per attempt
-	Retry      *Retry          `json:"retry,omitempty" yaml:"retry,omitempty"`           // optional
+	// Secret puts the result into the secrets instead of (or besides) the store, like Store:
+	// readable as ${secrets.<path>}, but never part of the output and masked in the logs.
+	Secret    string `json:"secret,omitempty" yaml:"secret,omitempty"`       // optional
+	OnSuccess string `json:"onSuccess,omitempty" yaml:"onSuccess,omitempty"` // optional
+	OnFail    string `json:"onFail,omitempty" yaml:"onFail,omitempty"`       // optional
+	Async     bool   `json:"async,omitempty" yaml:"async,omitempty"`         // optional
+	Timeout   int    `json:"timeout,omitempty" yaml:"timeout,omitempty"`     // optional, milliseconds per attempt
+	Retry     *Retry `json:"retry,omitempty" yaml:"retry,omitempty"`         // optional
 }
 
 type source string
@@ -90,6 +93,7 @@ type Coda struct {
 	statsMutex sync.Mutex
 	async      sync.WaitGroup // async operations still running
 	blacklist  []fn.FnCategory
+	secrets    fn.SecretStore // see SetSecretStore
 }
 
 type codaDTO struct {
@@ -160,6 +164,15 @@ func (c *Coda) Marshal() ([]byte, error) {
 		return yaml.Marshal(c.ToDto())
 	}
 	return json.Marshal(c.ToDto())
+}
+
+// SetSecretStore sets where the functions secret.get, secret.set and secret.delete keep
+// their values beyond the run, e.g. a server shared by the runs of several workflows.
+// Without one, these functions fail. Set it before Run.
+func (c *Coda) SetSecretStore(store fn.SecretStore) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	c.secrets = store
 }
 
 // Blacklist categories of operations for this run

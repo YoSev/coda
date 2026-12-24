@@ -82,6 +82,7 @@ const (
 	FnCategoryMath       FnCategory = "Math"
 	FnCategoryAI         FnCategory = "AI"
 	FnCategoryUtils      FnCategory = "Utils"
+	FnCategorySecrets    FnCategory = "Secrets"
 	FnCategoryThirdParty FnCategory = "Third Party"
 )
 
@@ -158,6 +159,7 @@ func New(version string) *Fn {
 		&fnTime{category: FnCategoryTime},
 		&fnString{category: FnCategoryString},
 		&fnCompare{category: FnCategoryUtils},
+		&fnSecret{category: FnCategorySecrets},
 		&fnThirdParty{category: FnCategoryThirdParty},
 	}
 	for _, handler := range h {

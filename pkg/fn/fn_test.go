@@ -2,6 +2,8 @@ package fn
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -113,5 +115,49 @@ func TestBase64RoundTrip(t *testing.T) {
 	}
 	if _, err := call(t, context.Background(), "hash.base64.decode", map[string]string{"value": "not base64!"}); err == nil {
 		t.Error("expected an error for invalid input")
+	}
+}
+
+// TestRedactNested masks the values inside object and array secrets, at any depth, besides
+// their JSON text; short values stay.
+func TestRedactNested(t *testing.T) {
+	secrets := map[string]json.RawMessage{
+		"session": json.RawMessage(`{"cookie":"sid-12345","hosts":["host-a.example",{"deep":"deep-value"}],"n":4711,"on":true}`),
+		"plain":   json.RawMessage(`"s3cret"`),
+		"short":   json.RawMessage(`{"x":"abc"}`),
+	}
+	in := `cookie sid-12345 for host-a.example (deep-value) n=4711 abc s3cret {"cookie":"sid-12345"}`
+	got := Redact(in, secrets)
+	if want := `cookie *** for *** (***) n=*** abc *** {"cookie":"***"}`; got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}
+
+// TestMemorySecretStore keeps values until their ttl, or DefaultTTL, expires.
+func TestMemorySecretStore(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(1000, 0)
+	s := NewMemorySecretStore()
+	s.now = func() time.Time { return now }
+	s.DefaultTTL = time.Minute
+	if err := s.Set(ctx, "a", json.RawMessage(`{"x":[1]}`), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Set(ctx, "b", json.RawMessage(`1`), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Set(ctx, "c", json.RawMessage(`null`), 0); err == nil {
+		t.Error("null accepted")
+	}
+	now = now.Add(2 * time.Minute)
+	if v, err := s.Get(ctx, "a"); err != nil || string(v) != `{"x":[1]}` {
+		t.Errorf("a: %s %v", v, err)
+	}
+	if _, err := s.Get(ctx, "b"); !errors.Is(err, ErrSecretNotFound) {
+		t.Errorf("b should have expired with the default ttl: %v", err)
+	}
+	now = now.Add(time.Hour)
+	if ok, _ := s.Delete(ctx, "a"); ok {
+		t.Error("deleted an expired value")
 	}
 }
