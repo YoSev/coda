@@ -94,6 +94,7 @@ func main() {
 | `action` | string | **Required.** The function to run, e.g. `http.request`. See [Functions](#functions). |
 | `params` | object | Parameters of the function. Values may contain [variables](#variables). |
 | `store` | string | Where to put the result in the store. Dots create nested paths: `"user.address"`. |
+| `secret` | string | Where to put the result in the secrets, like `store`: readable as `${secrets.<path>}`, never part of the output, masked in the logs (unless it is a plaintext secret). Both may be given. |
 | `entrypoint` | boolean | Marks the first operation. Exactly one operation must have it. |
 | `onSuccess` | string | Id of the operation to run next when this one succeeds. |
 | `onFail` | string | Id of the operation to run next when this one fails. |
@@ -214,6 +215,9 @@ A backslash escapes the next character in filter arguments, so they can contain 
 - `store` paths with dots write into nested objects: `"store": "user.address"` sets `store.user.address`.
 - Later operations read results with `${store.<key>}`.
 - `secrets` are read the same way (`${secrets.<key>}`) but never appear in the output.
+- An operation's `secret` field writes its result into the secrets instead, e.g. a token or cookie from a login request: `"secret": "login.cookie"`. Values of any kind are masked in the logs, also inside objects and arrays.
+- Secrets that are not confidential can be listed in `coda.plaintextSecrets` by path, e.g. `["region", "coda.region"]`: they and everything under them are not masked. A plaintext secret loaded by `secret.get` is added to it; a confidential value written over a plaintext one removes it again.
+- To keep secrets beyond the run, use the [secret functions](#secrets).
 
 ## Output: logs and stats
 
@@ -256,7 +260,7 @@ A backslash escapes the next character in filter arguments, so they can contain 
 | `async` | Set for async operations. |
 | `attempts` | Set when the operation was retried: the number of times its function was called. |
 
-Functions log what they do: `http.request` and `http.multipart` each request (`debug`; the URL without query) and its response (status, duration and size), `os.exec` the command and its stderr line by line (`debug`), `thirdparty.call` what the program writes to stderr (`info`), line by line as it writes it. At most 1000 lines of 4096 bytes are kept per call. The values of `secrets` are replaced with `***` in all entries.
+Functions log what they do: `http.request` and `http.multipart` each request (`debug`; the URL without query) and its response (status, duration and size), `os.exec` the command and its stderr line by line (`debug`), `thirdparty.call` what the program writes to stderr (`info`), line by line as it writes it. At most 1000 lines of 4096 bytes are kept per call. The values of `secrets` are replaced with `***` in all entries, except the plaintext ones (`coda.plaintextSecrets`).
 
 To get the entries while the workflow runs, e.g. to stream them to a server, register a function with `OnLog` before `Run`. It gets every entry as it is written, those written so far first: an operation's entry when the operation ends. Entries come in the order of the logs and one at a time, but from the goroutines of the run, and no other entry can be written meanwhile, so hand them over (e.g. to a channel) instead of sending them from the function:
 
@@ -366,6 +370,29 @@ Both return `status`, `headers` and `body`. Bodies with a JSON content type (`ap
 | `os.env.get` | Read an environment variable | `value`* |
 | `os.name` / `os.arch` | Operating system / architecture | — |
 | `io.stdout` / `io.stderr` | Write a string | `value`* |
+
+### Secrets
+
+Values kept beyond the run, e.g. a session cookie that one run logs in for and later runs reuse, also runs of other workflows. Where they are kept is up to the program running the workflow: it provides a `fn.SecretStore` with `SetSecretStore` (see [Go API](#go-api)); without one these functions fail. Values are any JSON but null: strings, numbers, booleans, objects and arrays.
+
+| Action | Description | Parameters |
+|---|---|---|
+| `secret.set` | Keep a value under a key, replacing the value and options it had. Fails for a locked secret | `key`*, `value`* (any), `ttl` (integer, seconds until it expires; default: as the store decides), `plaintext` (boolean: people may see it again and it is not masked in the logs; default `false`: encrypted, never revealed, masked), `locked` (boolean: runs can no longer change or delete it) |
+| `secret.get` | Load a value. Fails if there is none (or it expired), unless `default` is given | `key`*, `default` (any) |
+| `secret.delete` | Remove a value; returns whether it existed. Fails for a locked secret | `key`* |
+
+Load values with the operation's `secret` field, not `store`: so they stay out of the output and, unless they are plaintext, are masked in the logs.
+
+```json
+{
+  "operations": {
+    "load":  { "entrypoint": true, "action": "secret.get", "params": { "key": "session" }, "secret": "session", "onSuccess": "call", "onFail": "login" },
+    "login": { "action": "http.request", "params": { "url": "https://api.example/login", "method": "POST" }, "secret": "login", "onSuccess": "save" },
+    "save":  { "action": "secret.set", "params": { "key": "session", "value": { "cookie": "${secrets.login.headers.Set-Cookie.0}" }, "ttl": 3600 }, "onSuccess": "load" },
+    "call":  { "action": "http.request", "params": { "url": "https://api.example/data", "headers": { "Cookie": "${secrets.session.cookie}" } }, "store": "data" }
+  }
+}
+```
 
 ### Messaging, AI, utils, third party
 
@@ -478,10 +505,11 @@ invalid JSON: operations.a.params.operator: … must be one of the following: "e
 | `(*Coda).OnLog(func(LogEntry))` | Get every log entry as it is written, e.g. to stream the logs of a running workflow, see [Log entries](#log-entries). |
 | `(*Coda).Marshal()` | The result: store, plus logs and stats if enabled. |
 | `(*Coda).ToDto()` | The same result as a Go value. |
+| `(*Coda).SetSecretStore(fn.SecretStore)` | Where the [secret functions](#secrets) keep their values: implement `Get` (returning the value with its `fn.SecretOptions`), `Set` (with `fn.SecretOptions`: a ttl, 0 for the store's default, whether it is plaintext and whether it is locked) and `Delete`; `Set` and `Delete` return `fn.ErrSecretLocked` for locked secrets, e.g. backed by a server. `fn.NewMemorySecretStore()` keeps them in memory. |
 | `(*Coda).Blacklist(fn.FnCategory)` | Disable a category of functions for this run, e.g. `fn.FnCategoryOS`. Operations of that category fail. |
 | `(*Coda).Schema()` | The JSON schema for workflows. |
 
-Categories: `File`, `Image`, `String`, `Time`, `I/O`, `Messaging`, `OS`, `HTTP`, `Hash`, `Math`, `AI`, `Utils`, `Third Party`.
+Categories: `File`, `Image`, `String`, `Time`, `I/O`, `Messaging`, `OS`, `HTTP`, `Hash`, `Math`, `AI`, `Utils`, `Secrets`, `Third Party`.
 
 ### Custom functions
 

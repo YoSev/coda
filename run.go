@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -150,7 +151,8 @@ func (c *Coda) finishOperation(l *opLog, start time.Time, attempts int, err erro
 // execAndStore calls the operation's function, retrying it as configured,
 // and stores its result. It returns the number of attempts made.
 func (c *Coda) execAndStore(ctx context.Context, l *opLog, action *fn.FnEntry, op Operation) (int, error) {
-	result, attempts, err := c.callWithRetry(ctx, l, action, op)
+	info := &fn.CallInfo{}
+	result, attempts, err := c.callWithRetry(fn.WithCallInfo(ctx, info), l, action, op)
 	if err != nil {
 		return attempts, err
 	}
@@ -159,17 +161,59 @@ func (c *Coda) execAndStore(ctx context.Context, l *opLog, action *fn.FnEntry, o
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 
-	if op.Store != "" && len(result) != 0 {
-		// check if the result should be stored in a JSON path
-		if strings.Contains(op.Store, ".") {
-			if err := c.storeNestedJSONValue(op.Store, result); err != nil {
-				return attempts, fmt.Errorf("failed to store nested value: %v", err)
-			}
-		} else {
-			c.Store[op.Store] = result
+	if len(result) == 0 {
+		return attempts, nil
+	}
+	if op.Store != "" {
+		if c.Store == nil {
+			c.Store = make(map[string]json.RawMessage)
+		}
+		if err := writeResult(c.Store, op.Store, result); err != nil {
+			return attempts, fmt.Errorf("failed to store nested value: %v", err)
 		}
 	}
+	if op.Secret != "" {
+		if c.Secrets == nil {
+			c.Secrets = make(map[string]json.RawMessage)
+		}
+		if err := writeResult(c.Secrets, op.Secret, result); err != nil {
+			return attempts, fmt.Errorf("failed to store nested secret: %v", err)
+		}
+		c.markSecret(op.Secret, info.Plaintext())
+	}
 	return attempts, nil
+}
+
+// markSecret records whether the secret just written at path is plaintext (not masked in the
+// logs) or confidential; under mutex. A confidential one under a plaintext path makes that
+// whole path confidential: masking too much is better than too little.
+func (c *Coda) markSecret(path string, plaintext bool) {
+	if c.Coda == nil {
+		c.Coda = &CodaSettings{}
+	}
+	kept := c.Coda.PlaintextSecrets[:0:0]
+	for _, p := range c.Coda.PlaintextSecrets {
+		under := p == path || strings.HasPrefix(p, path+".") // replaced by the new value
+		above := strings.HasPrefix(path, p+".")              // contains the new value
+		if under || (above && !plaintext) {
+			continue
+		}
+		kept = append(kept, p)
+	}
+	if plaintext && !fn.IsPlaintextPath(path, kept) {
+		kept = append(kept, path)
+	}
+	c.Coda.PlaintextSecrets = kept
+}
+
+// writeResult writes value into target (the store or the secrets) under path: a key, or
+// dot-separated keys of nested objects.
+func writeResult(target map[string]json.RawMessage, path string, value json.RawMessage) error {
+	if !strings.Contains(path, ".") {
+		target[path] = value
+		return nil
+	}
+	return storeNestedJSONValue(target, path, value)
 }
 
 // callWithRetry calls the function up to 1 + op.Retry.Max times, until it
@@ -185,6 +229,9 @@ func (c *Coda) callWithRetry(ctx context.Context, l *opLog, action *fn.FnEntry, 
 	}
 
 	for attempt := 1; ; attempt++ {
+		if info := fn.CallInfoFrom(ctx); info != nil {
+			info.Reset()
+		}
 		result, err := c.callWithTimeout(ctx, l, action, op)
 		if err == nil || attempt > retries || ctx.Err() != nil {
 			return result, attempt, err
@@ -206,6 +253,11 @@ func (c *Coda) callWithTimeout(ctx context.Context, l *opLog, action *fn.FnEntry
 	var closed atomic.Bool
 	defer closed.Store(true)
 	ctx = fn.WithLogger(ctx, l.logger(&closed))
+	c.mutex.RLock()
+	if c.secrets != nil {
+		ctx = fn.WithSecretStore(ctx, c.secrets)
+	}
+	c.mutex.RUnlock()
 	if op.Timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(op.Timeout)*time.Millisecond)
@@ -259,13 +311,13 @@ func (c *Coda) callHandler(ctx context.Context, action *fn.FnEntry, params json.
 	}
 
 	c.mutex.RLock()
-	env := &fn.FnEnv{Store: maps.Clone(c.Store), Secrets: maps.Clone(c.Secrets)}
+	env := &fn.FnEnv{Store: maps.Clone(c.Store), Secrets: maps.Clone(c.Secrets), PlaintextSecrets: slices.Clone(c.plaintextSecrets())}
 	c.mutex.RUnlock()
 
 	return action.EnvHandler(ctx, env, params)
 }
 
-func (c *Coda) storeNestedJSONValue(path string, value json.RawMessage) error {
+func storeNestedJSONValue(target map[string]json.RawMessage, path string, value json.RawMessage) error {
 	parts := strings.Split(path, ".")
 	rootKey := parts[0]
 
@@ -273,7 +325,7 @@ func (c *Coda) storeNestedJSONValue(path string, value json.RawMessage) error {
 	var rootObj map[string]interface{}
 
 	// If the root key exists, start with that data
-	if existingData, exists := c.Store[rootKey]; exists {
+	if existingData, exists := target[rootKey]; exists {
 		if err := json.Unmarshal(existingData, &rootObj); err != nil {
 			rootObj = make(map[string]interface{})
 		}
@@ -322,7 +374,7 @@ func (c *Coda) storeNestedJSONValue(path string, value json.RawMessage) error {
 	}
 
 	// Store the updated structure
-	c.Store[rootKey] = json.RawMessage(updatedData)
+	target[rootKey] = json.RawMessage(updatedData)
 	return nil
 }
 

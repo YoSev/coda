@@ -66,8 +66,10 @@ func (c *Coda) logLevel() LogLevel {
 	return DefaultLogLevel
 }
 
-// redactSecrets replaces the values of the run's secrets in the entry's texts with "***":
-// error messages and the logs of functions may quote them, e.g. in a URL.
+// redactSecrets replaces the values of the run's confidential secrets (all but those of
+// coda.plaintextSecrets) in the entry's texts with "***":
+// error messages, the logs of functions and names made from params may quote them, e.g. in
+// a URL.
 func (c *Coda) redactSecrets(entry *LogEntry) {
 	c.mutex.RLock()
 	secrets := c.Secrets
@@ -75,8 +77,18 @@ func (c *Coda) redactSecrets(entry *LogEntry) {
 	if len(secrets) == 0 {
 		return
 	}
-	entry.Message = fn.Redact(entry.Message, secrets)
-	entry.Error = fn.Redact(entry.Error, secrets)
+	plaintext := c.plaintextSecrets()
+	entry.Message = fn.RedactConfidential(entry.Message, secrets, plaintext)
+	entry.Error = fn.RedactConfidential(entry.Error, secrets, plaintext)
+	entry.Name = fn.RedactConfidential(entry.Name, secrets, plaintext) // named after the resolved params (LogName)
+}
+
+// plaintextSecrets returns the paths of the secrets that are not confidential; under mutex.
+func (c *Coda) plaintextSecrets() []string {
+	if c.Coda == nil {
+		return nil
+	}
+	return c.Coda.PlaintextSecrets
 }
 
 // addLog writes an entry, unless its level is below coda.logLevel.

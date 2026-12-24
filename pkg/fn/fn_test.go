@@ -2,6 +2,8 @@ package fn
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -113,5 +115,84 @@ func TestBase64RoundTrip(t *testing.T) {
 	}
 	if _, err := call(t, context.Background(), "hash.base64.decode", map[string]string{"value": "not base64!"}); err == nil {
 		t.Error("expected an error for invalid input")
+	}
+}
+
+// TestRedactNested masks the values inside object and array secrets, at any depth, besides
+// their JSON text; short values stay.
+func TestRedactNested(t *testing.T) {
+	secrets := map[string]json.RawMessage{
+		"session": json.RawMessage(`{"cookie":"sid-12345","hosts":["host-a.example",{"deep":"deep-value"}],"n":4711,"on":true}`),
+		"plain":   json.RawMessage(`"s3cret"`),
+		"short":   json.RawMessage(`{"x":"abc"}`),
+	}
+	in := `cookie sid-12345 for host-a.example (deep-value) n=4711 abc s3cret {"cookie":"sid-12345"}`
+	got := Redact(in, secrets)
+	if want := `cookie *** for *** (***) n=*** abc *** {"cookie":"***"}`; got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}
+
+// TestMemorySecretStore keeps values until their ttl, or DefaultTTL, expires.
+func TestMemorySecretStore(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(1000, 0)
+	s := NewMemorySecretStore()
+	s.now = func() time.Time { return now }
+	s.DefaultTTL = time.Minute
+	if err := s.Set(ctx, "a", json.RawMessage(`{"x":[1]}`), SecretOptions{TTL: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Set(ctx, "b", json.RawMessage(`1`), SecretOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Set(ctx, "c", json.RawMessage(`null`), SecretOptions{}); err == nil {
+		t.Error("null accepted")
+	}
+	now = now.Add(2 * time.Minute)
+	if v, opts, err := s.Get(ctx, "a"); err != nil || string(v) != `{"x":[1]}` || opts.TTL != 58*time.Minute {
+		t.Errorf("a: %s %v", v, err)
+	}
+	if _, _, err := s.Get(ctx, "b"); !errors.Is(err, ErrSecretNotFound) {
+		t.Errorf("b should have expired with the default ttl: %v", err)
+	}
+	now = now.Add(time.Hour)
+	if ok, _ := s.Delete(ctx, "a"); ok {
+		t.Error("deleted an expired value")
+	}
+}
+
+// TestMemorySecretStoreLocked: a locked value cannot be set or deleted; its options come back.
+func TestMemorySecretStoreLocked(t *testing.T) {
+	ctx := context.Background()
+	s := NewMemorySecretStore()
+	if err := s.Set(ctx, "k", json.RawMessage(`"v"`), SecretOptions{Locked: true, Plaintext: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Set(ctx, "k", json.RawMessage(`"w"`), SecretOptions{}); !errors.Is(err, ErrSecretLocked) {
+		t.Errorf("set locked: %v", err)
+	}
+	if _, err := s.Delete(ctx, "k"); !errors.Is(err, ErrSecretLocked) {
+		t.Errorf("delete locked: %v", err)
+	}
+	if v, opts, err := s.Get(ctx, "k"); err != nil || string(v) != `"v"` || !opts.Locked || !opts.Plaintext {
+		t.Errorf("get %s %+v %v", v, opts, err)
+	}
+}
+
+// TestRedactConfidential leaves the plaintext secrets (and what is under them) alone.
+func TestRedactConfidential(t *testing.T) {
+	secrets := map[string]json.RawMessage{
+		"coda":    json.RawMessage(`{"region":"eu-west-1","token":"t0k3n-xyz","cfg":{"host":"db.example","pass":"p4ssw0rd"}}`),
+		"session": json.RawMessage(`"sid-12345"`),
+		"plain":   json.RawMessage(`"visible-value"`),
+	}
+	in := `eu-west-1 t0k3n-xyz db.example p4ssw0rd sid-12345 visible-value`
+	got := RedactConfidential(in, secrets, []string{"coda.region", "coda.cfg.host", "plain"})
+	if want := `eu-west-1 *** db.example *** *** visible-value`; got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+	if got := Redact(in, secrets); got != `*** *** *** *** *** ***` {
+		t.Errorf("Redact masks all: %s", got)
 	}
 }

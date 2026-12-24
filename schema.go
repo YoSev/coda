@@ -209,6 +209,7 @@ func operationSchema(action string, entry *fn.FnEntry) map[string]any {
 		"action":     map[string]any{"type": "string", "const": action},
 		"entrypoint": map[string]string{"type": "boolean"},
 		"store":      map[string]string{"type": "string"},
+		"secret":     map[string]string{"type": "string"},
 		"onSuccess":  map[string]string{"type": "string"},
 		"onFail":     map[string]string{"type": "string"},
 		"async":      map[string]string{"type": "boolean"},

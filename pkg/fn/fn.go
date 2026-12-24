@@ -15,6 +15,9 @@ import (
 type FnEnv struct {
 	Store   map[string]json.RawMessage
 	Secrets map[string]json.RawMessage
+	// PlaintextSecrets are the paths of the secrets that are not confidential, see
+	// RedactConfidential.
+	PlaintextSecrets []string
 }
 
 // Handler implements a function. params holds the operation's parameters
@@ -82,6 +85,7 @@ const (
 	FnCategoryMath       FnCategory = "Math"
 	FnCategoryAI         FnCategory = "AI"
 	FnCategoryUtils      FnCategory = "Utils"
+	FnCategorySecrets    FnCategory = "Secrets"
 	FnCategoryThirdParty FnCategory = "Third Party"
 )
 
@@ -158,6 +162,7 @@ func New(version string) *Fn {
 		&fnTime{category: FnCategoryTime},
 		&fnString{category: FnCategoryString},
 		&fnCompare{category: FnCategoryUtils},
+		&fnSecret{category: FnCategorySecrets},
 		&fnThirdParty{category: FnCategoryThirdParty},
 	}
 	for _, handler := range h {

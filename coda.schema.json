@@ -11,7 +11,8 @@
         "stats": { "type": "boolean" },
         "extended": { "type": "boolean" },
         "maxSteps": { "type": "integer", "minimum": 1 },
-        "logLevel": { "type": "string", "enum": ["debug", "info", "warn", "error"] }
+        "logLevel": { "type": "string", "enum": ["debug", "info", "warn", "error"] },
+        "plaintextSecrets": { "type": "array", "items": { "type": "string" } }
       },
       "additionalProperties": false,
       "required": []

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -81,7 +82,7 @@ func (f *fnThirdParty) call(ctx context.Context, env *FnEnv, j json.RawMessage) 
 	}, req)
 	if err != nil {
 		// error messages contain the program's stderr: never let secrets leak into coda's logs
-		return nil, errors.New(Redact(err.Error(), env.Secrets))
+		return nil, errors.New(RedactConfidential(err.Error(), env.Secrets, env.PlaintextSecrets))
 	}
 	return result, nil
 }
@@ -108,18 +109,27 @@ func nonNil(m map[string]json.RawMessage) map[string]json.RawMessage {
 // every message they happen to appear in.
 const minRedactLen = 4
 
-// Redact replaces every secret value found in s with "***". Values shorter than 4
-// characters are left alone: they would mangle unrelated text.
+// Redact replaces every secret value found in s with "***": strings, the JSON text of
+// numbers and booleans, and of objects and arrays both their JSON text and every value in
+// them, at any depth (e.g. secrets.session.cookie). Values shorter than 4 characters are
+// left alone: they would mangle unrelated text.
 func Redact(s string, secrets map[string]json.RawMessage) string {
+	return RedactConfidential(s, secrets, nil)
+}
+
+// RedactConfidential is Redact without the plaintext secrets: those at the paths in
+// plaintext (e.g. "coda.region") or under them are not confidential and stay as they are.
+func RedactConfidential(s string, secrets map[string]json.RawMessage, plaintext []string) string {
 	values := make([]string, 0, len(secrets))
-	for _, raw := range secrets {
-		var v string
+	for key, raw := range secrets {
+		var v any
 		if json.Unmarshal(raw, &v) != nil {
-			v = string(raw) // non-string secret: redact its JSON text
+			if text := strings.TrimSpace(string(raw)); len(text) >= minRedactLen && !IsPlaintextPath(key, plaintext) {
+				values = append(values, text)
+			}
+			continue
 		}
-		if len(v) >= minRedactLen {
-			values = append(values, v)
-		}
+		values, _ = appendConfidential(values, key, v, plaintext)
 	}
 	// longest first, so a secret containing another one is replaced as a whole
 	sort.Slice(values, func(i, k int) bool { return len(values[i]) > len(values[k]) })
@@ -127,4 +137,60 @@ func Redact(s string, secrets map[string]json.RawMessage) string {
 		s = strings.ReplaceAll(s, v, "***")
 	}
 	return s
+}
+
+// IsPlaintextPath reports whether the secret at path (dot-separated, e.g. "coda.region") is
+// one of plaintext or lies under one of them.
+func IsPlaintextPath(path string, plaintext []string) bool {
+	for _, p := range plaintext {
+		if path == p || strings.HasPrefix(path, p+".") {
+			return true
+		}
+	}
+	return false
+}
+
+// hasPlaintextUnder reports whether a path under path is plaintext.
+func hasPlaintextUnder(path string, plaintext []string) bool {
+	for _, p := range plaintext {
+		if strings.HasPrefix(p, path+".") {
+			return true
+		}
+	}
+	return false
+}
+
+// appendConfidential appends the texts to redact of the secret v at path, see Redact; it
+// reports whether it is confidential as a whole (nothing in it is plaintext).
+func appendConfidential(values []string, path string, v any, plaintext []string) ([]string, bool) {
+	if IsPlaintextPath(path, plaintext) {
+		return values, false
+	}
+	add := func(text string) {
+		if len(text) >= minRedactLen {
+			values = append(values, text)
+		}
+	}
+	whole := !hasPlaintextUnder(path, plaintext)
+	switch t := v.(type) {
+	case nil:
+	case string:
+		add(t)
+	case map[string]any:
+		for key, item := range t {
+			values, _ = appendConfidential(values, path+"."+key, item, plaintext)
+		}
+	case []any:
+		for i, item := range t {
+			values, _ = appendConfidential(values, path+"."+strconv.Itoa(i), item, plaintext)
+		}
+	}
+	switch v.(type) {
+	case nil, string:
+	default: // numbers and booleans; objects and arrays without plaintext in them
+		if b, err := json.Marshal(v); err == nil && whole {
+			add(string(b))
+		}
+	}
+	return values, whole
 }
